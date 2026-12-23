@@ -19,6 +19,10 @@ class BikeBleService : Service() {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var gatt: BluetoothGatt? = null
     private var tbtChar: BluetoothGattCharacteristic? = null
+    private var activeScanner: BluetoothLeScanner? = null
+    private var activeCallback: ScanCallback? = null
+    private var scanJob: Job? = null
+    private var isScanning = false
 
     private val _status = MutableStateFlow("DISCONNECTED")
     val status = _status.asStateFlow()
@@ -31,7 +35,7 @@ class BikeBleService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        startForeground(101, buildNotification("Waiting for Pulsar cluster..."))
+        startForeground(101, buildNotification("Ready to connect to Pulsar"))
     }
 
     private fun buildNotification(text: String): Notification {
@@ -47,23 +51,49 @@ class BikeBleService : Service() {
             .build()
     }
 
+    fun stopScan() {
+        scanJob?.cancel()
+        activeCallback?.let { cb ->
+            try { activeScanner?.stopScan(cb) } catch (_: Exception) {}
+        }
+        activeCallback = null
+        isScanning = false
+    }
+
     fun startScanAndConnect() {
-        val adapter = getSystemService(BluetoothManager::class.java)?.adapter ?: return
-        val scanner = adapter.bluetoothLeScanner ?: return
-        _status.value = "SCANNING..."
+        if (isScanning) return
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter ?: run {
+            _status.value = "BLUETOOTH OFF"
+            return
+        }
+        val scanner = adapter.bluetoothLeScanner ?: run {
+            _status.value = "BLE UNAVAILABLE"
+            return
+        }
 
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
+        // Clean up any previous stuck connection before scanning again
+        gatt?.close()
+        gatt = null
+        activeScanner = scanner
+        isScanning = true
+        _status.value = "SCANNING (15s)..."
 
-        scanner.startScan(null, settings, object : ScanCallback() {
+        val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val name = result.device.name ?: return
-                if (name.contains("PULSAR", ignoreCase = true) ||
-                    name.contains("BAJAJ", ignoreCase = true)
+                val name = result.device.name.orEmpty()
+                val hasOtcUuid = result.scanRecord?.serviceUuids?.any {
+                    it.uuid == OtcBleProtocol.SERVICE_UUID
+                } == true
+
+                if (hasOtcUuid ||
+                    name.contains("PULSAR", ignoreCase = true) ||
+                    name.contains("PULSOR", ignoreCase = true) ||
+                    name.contains("BAJAJ", ignoreCase = true) ||
+                    name.contains("9779", ignoreCase = true)
                 ) {
-                    scanner.stopScan(this)
-                    _status.value = "CONNECTING TO $name..."
+                    stopScan()
+                    val label = name.ifBlank { result.device.address }
+                    _status.value = "CONNECTING TO $label..."
                     gatt = result.device.connectGatt(
                         this@BikeBleService,
                         false,
@@ -72,29 +102,52 @@ class BikeBleService : Service() {
                     )
                 }
             }
-        })
+
+            override fun onScanFailed(errorCode: Int) {
+                stopScan()
+                _status.value = "SCAN ERROR ($errorCode) — TAP TO RETRY"
+            }
+        }
+
+        activeCallback = callback
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .build()
+        scanner.startScan(null, settings, callback)
+
+        // 15-second timeout so it never stays stuck on SCANNING... forever
+        scanJob = scope.launch {
+            delay(15000)
+            if (isScanning) {
+                stopScan()
+                _status.value = "NOT FOUND — TAP TO RETRY"
+            }
+        }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                _status.value = "CONNECTED (MTU...)"
-                g.requestMtu(256)
+                _status.value = "CONNECTED — DISCOVERING..."
+                // Skip straight to service discovery if MTU request isn't needed first
+                g.discoverServices()
             } else {
-                _status.value = "DISCONNECTED — RETRYING"
-                scope.launch {
-                    delay(4000)
-                    startScanAndConnect()
-                }
+                g.close()
+                if (gatt == g) gatt = null
+                _status.value = "DISCONNECTED (code $status) — TAP TO RETRY"
             }
         }
 
-        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            g.discoverServices()
-        }
-
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            val svc = g.getService(OtcBleProtocol.SERVICE_UUID) ?: return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                _status.value = "SERVICE ERROR ($status)"
+                return
+            }
+            val svc = g.getService(OtcBleProtocol.SERVICE_UUID)
+            if (svc == null) {
+                _status.value = "CONNECTED (NO OTC SERVICE)"
+                return
+            }
             tbtChar = svc.getCharacteristic(OtcBleProtocol.TBT_NAV_UUID)
             _status.value = "LINKED TO OTC CLUSTER"
         }
@@ -109,6 +162,7 @@ class BikeBleService : Service() {
     }
 
     override fun onDestroy() {
+        stopScan()
         scope.cancel()
         gatt?.close()
         super.onDestroy()
