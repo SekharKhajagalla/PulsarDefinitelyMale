@@ -5,6 +5,7 @@ import android.app.*
 import android.bluetooth.*
 import android.bluetooth.le.*
 import android.content.Intent
+import android.os.BatteryManager
 import android.os.Binder
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -19,11 +20,17 @@ class BikeBleService : Service() {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var gatt: BluetoothGatt? = null
     private var tbtChar: BluetoothGattCharacteristic? = null
+    private var telemetryChar: BluetoothGattCharacteristic? = null
     private var alertsChar: BluetoothGattCharacteristic? = null
+    private var missedCallChar: BluetoothGattCharacteristic? = null
     private var activeScanner: BluetoothLeScanner? = null
     private var activeCallback: ScanCallback? = null
     private var scanJob: Job? = null
+    private var heartbeatJob: Job? = null
     private var isScanning = false
+
+    private var activeCall = false
+    private var activeCallerName = ""
 
     private val _status = MutableStateFlow("DISCONNECTED")
     val status = _status.asStateFlow()
@@ -59,6 +66,11 @@ class BikeBleService : Service() {
             .build()
     }
 
+    private fun getPhoneBattery(): Int {
+        val bm = getSystemService(BatteryManager::class.java) ?: return 80
+        return bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100)
+    }
+
     private fun matchesPulsar(device: BluetoothDevice): Boolean {
         val name = device.name.orEmpty()
         return name.contains("PULSAR", ignoreCase = true) ||
@@ -89,6 +101,48 @@ class BikeBleService : Service() {
         return true
     }
 
+    private fun startHeartbeat() {
+        heartbeatJob?.cancel()
+        heartbeatJob = scope.launch {
+            while (isActive && _isLinked.value) {
+                sendTelemetryNow()
+                delay(3000L)
+            }
+        }
+    }
+
+    private fun stopHeartbeat() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+    }
+
+    private fun sendTelemetryNow() {
+        val g = gatt ?: return
+        val ch = telemetryChar ?: return
+        val frame = OtcBleProtocol.buildTelemetryFrame(
+            batteryPct = getPhoneBattery(),
+            signalBars = 4,
+            isCallActive = activeCall,
+            callerName = activeCallerName
+        )
+        writeChar(g, ch, frame)
+    }
+
+    private fun writeChar(g: BluetoothGatt, ch: BluetoothGattCharacteristic, data: ByteArray): Boolean {
+        val supportsDefault = (ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
+        ch.writeType = if (supportsDefault) {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        }
+        ch.value = data
+        return try {
+            g.writeCharacteristic(ch)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun stopScan() {
         scanJob?.cancel()
         activeCallback?.let { cb ->
@@ -111,6 +165,7 @@ class BikeBleService : Service() {
             return
         }
 
+        stopHeartbeat()
         gatt?.close()
         gatt = null
         _isLinked.value = false
@@ -165,6 +220,7 @@ class BikeBleService : Service() {
                 _status.value = "CONNECTED — DISCOVERING..."
                 g.discoverServices()
             } else {
+                stopHeartbeat()
                 g.close()
                 if (gatt == g) gatt = null
                 _isLinked.value = false
@@ -183,35 +239,67 @@ class BikeBleService : Service() {
                 return
             }
             tbtChar = svc.getCharacteristic(OtcBleProtocol.TBT_NAV_UUID)
+            telemetryChar = svc.getCharacteristic(OtcBleProtocol.TELEMETRY_UUID)
+            missedCallChar = svc.getCharacteristic(OtcBleProtocol.MISSED_CALL_UUID)
             alertsChar = svc.getCharacteristic(OtcBleProtocol.ALERTS_UUID)
+
             _isLinked.value = true
-            _status.value = "LINKED TO OTC CLUSTER"
+            _status.value = if (telemetryChar != null && alertsChar != null) {
+                "LINKED TO OTC CLUSTER"
+            } else {
+                "LINKED (PARTIAL OTC CHARS)"
+            }
+            startHeartbeat()
+        }
+
+        override fun onCharacteristicWrite(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            if (characteristic.uuid == OtcBleProtocol.ALERTS_UUID) {
+                val tag = if (status == BluetoothGatt.GATT_SUCCESS) "ACK OK" else "ACK ERR $status"
+                _lastAlert.value = "${_lastAlert.value.substringBefore(" | ")} | $tag"
+            }
         }
     }
 
     fun sendTurnByTurn(frame: ByteArray) {
         val g = gatt ?: return
         val ch = tbtChar ?: return
-        ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        ch.value = frame
-        g.writeCharacteristic(ch)
+        writeChar(g, ch, frame)
     }
 
     fun sendAlert(type: String, title: String, text: String) {
-        val cleanTitle = title.replace(Regex("[^\\x20-\\x7E]"), "").take(18)
-        val cleanText = text.replace(Regex("[^\\x20-\\x7E]"), "").take(24)
-        val summary = "[$type] $cleanTitle: $cleanText"
-        _lastAlert.value = summary
+        val summary = "[$type] ${title.take(18)}: ${text.take(24)}"
+        val g = gatt
+        val ch = alertsChar
 
-        val g = gatt ?: return
-        val ch = alertsChar ?: return
-        val payload = summary.take(48).toByteArray(Charsets.US_ASCII)
-        ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        ch.value = payload
-        g.writeCharacteristic(ch)
+        if (type.equals("CALL", ignoreCase = true)) {
+            activeCall = true
+            activeCallerName = title.ifBlank { "Incoming" }
+            sendTelemetryNow()
+        }
+
+        if (g == null || ch == null) {
+            _lastAlert.value = "$summary | TX FAIL (no char)"
+            return
+        }
+
+        val frame = OtcBleProtocol.buildAlertFrame(type, title, text)
+        val ok = writeChar(g, ch, frame)
+        _lastAlert.value = if (ok) "$summary | TX SENT" else "$summary | TX FAILED"
+    }
+
+    fun clearCallState() {
+        activeCall = false
+        activeCallerName = ""
+        sendTelemetryNow()
+        _lastAlert.value = "Call state cleared"
     }
 
     override fun onDestroy() {
+        stopHeartbeat()
         stopScan()
         scope.cancel()
         gatt?.close()
