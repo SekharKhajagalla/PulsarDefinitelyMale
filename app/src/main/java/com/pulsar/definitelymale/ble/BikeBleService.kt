@@ -19,6 +19,7 @@ class BikeBleService : Service() {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var gatt: BluetoothGatt? = null
     private var tbtChar: BluetoothGattCharacteristic? = null
+    private var alertsChar: BluetoothGattCharacteristic? = null
     private var activeScanner: BluetoothLeScanner? = null
     private var activeCallback: ScanCallback? = null
     private var scanJob: Job? = null
@@ -26,6 +27,12 @@ class BikeBleService : Service() {
 
     private val _status = MutableStateFlow("DISCONNECTED")
     val status = _status.asStateFlow()
+
+    private val _isLinked = MutableStateFlow(false)
+    val isLinked = _isLinked.asStateFlow()
+
+    private val _lastAlert = MutableStateFlow("No alerts sent yet")
+    val lastAlert = _lastAlert.asStateFlow()
 
     inner class LocalBinder : Binder() {
         fun getService(): BikeBleService = this@BikeBleService
@@ -35,7 +42,7 @@ class BikeBleService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        startForeground(101, buildNotification("Ready to connect to Pulsar"))
+        startForeground(101, buildNotification("Ready to connect to PULSAR9779"))
     }
 
     private fun buildNotification(text: String): Notification {
@@ -71,9 +78,9 @@ class BikeBleService : Service() {
             return
         }
 
-        // Clean up any previous stuck connection before scanning again
         gatt?.close()
         gatt = null
+        _isLinked.value = false
         activeScanner = scanner
         isScanning = true
         _status.value = "SCANNING (15s)..."
@@ -115,7 +122,6 @@ class BikeBleService : Service() {
             .build()
         scanner.startScan(null, settings, callback)
 
-        // 15-second timeout so it never stays stuck on SCANNING... forever
         scanJob = scope.launch {
             delay(15000)
             if (isScanning) {
@@ -129,11 +135,11 @@ class BikeBleService : Service() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 _status.value = "CONNECTED — DISCOVERING..."
-                // Skip straight to service discovery if MTU request isn't needed first
                 g.discoverServices()
             } else {
                 g.close()
                 if (gatt == g) gatt = null
+                _isLinked.value = false
                 _status.value = "DISCONNECTED (code $status) — TAP TO RETRY"
             }
         }
@@ -149,6 +155,8 @@ class BikeBleService : Service() {
                 return
             }
             tbtChar = svc.getCharacteristic(OtcBleProtocol.TBT_NAV_UUID)
+            alertsChar = svc.getCharacteristic(OtcBleProtocol.ALERTS_UUID)
+            _isLinked.value = true
             _status.value = "LINKED TO OTC CLUSTER"
         }
     }
@@ -158,6 +166,20 @@ class BikeBleService : Service() {
         val ch = tbtChar ?: return
         ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         ch.value = frame
+        g.writeCharacteristic(ch)
+    }
+
+    fun sendAlert(type: String, title: String, text: String) {
+        val cleanTitle = title.replace(Regex("[^\\x20-\\x7E]"), "").take(18)
+        val cleanText = text.replace(Regex("[^\\x20-\\x7E]"), "").take(24)
+        val summary = "[$type] $cleanTitle: $cleanText"
+        _lastAlert.value = summary
+
+        val g = gatt ?: return
+        val ch = alertsChar ?: return
+        val payload = summary.take(48).toByteArray(Charsets.US_ASCII)
+        ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        ch.value = payload
         g.writeCharacteristic(ch)
     }
 
