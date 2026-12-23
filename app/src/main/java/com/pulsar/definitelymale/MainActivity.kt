@@ -39,7 +39,9 @@ import androidx.core.view.WindowCompat
 import com.google.android.gms.location.*
 import com.pulsar.definitelymale.ble.BikeBleService
 import com.pulsar.definitelymale.ble.BikeNotificationListener
+import com.pulsar.definitelymale.ble.OtcBleProtocol
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.util.Calendar
 
 private val BgDark = Color(0xFF0B0E14)
 private val CardDark = Color(0xFF141923)
@@ -93,29 +95,40 @@ class MainActivity : ComponentActivity() {
         startForegroundService(intent)
         bindService(intent, connection, Context.BIND_AUTO_CREATE)
 
-        // Wire live Call, SMS & WhatsApp notifications straight to BLE
+        // Wire live Calls, SMS & WhatsApp notifications
         BikeNotificationListener.onAlertReceived = { type, title, text ->
             bleService?.sendAlert(type, title, text)
-            lastAlert.value = "[$type] $title: $text"
+        }
+
+        // Wire Google Maps / Waze Turn-by-Turn updates (0110)
+        BikeNotificationListener.onNavUpdate = { title, text ->
+            val cal = Calendar.getInstance()
+            val hour = cal.get(Calendar.HOUR).let { if (it == 0) 12 else it }
+            val min = cal.get(Calendar.MINUTE)
+            val isPm = cal.get(Calendar.AM_PM) == Calendar.PM
+            val frame = OtcBleProtocol.buildTbtFrame(
+                maneuverOpcode = 0x42, // Default straight/forward opcode
+                nextTurnMeters = 200,
+                totalMeters = 1000,
+                etaHour = hour,
+                etaMin = min,
+                isPm = isPm,
+                streetName = title.ifBlank { text }
+            )
+            bleService?.sendTurnByTurn(frame)
         }
 
         requestAppPermissions()
 
         setContent {
             LaunchedEffect(bleService) {
-                bleService?.let { svc ->
-                    svc.status.collect { bleStatus.value = it }
-                }
+                bleService?.let { svc -> svc.status.collect { bleStatus.value = it } }
             }
             LaunchedEffect(bleService) {
-                bleService?.let { svc ->
-                    svc.isLinked.collect { bleLinked.value = it }
-                }
+                bleService?.let { svc -> svc.isLinked.collect { bleLinked.value = it } }
             }
             LaunchedEffect(bleService) {
-                bleService?.let { svc ->
-                    svc.lastAlert.collect { lastAlert.value = it }
-                }
+                bleService?.let { svc -> svc.lastAlert.collect { lastAlert.value = it } }
             }
 
             val status by bleStatus.collectAsState()
@@ -132,10 +145,8 @@ class MainActivity : ComponentActivity() {
                 lastAlert = alertText,
                 onResetPeak = { peakSpeedKmh.value = 0 },
                 onScanClick = { bleService?.startScanAndConnect() },
-                onTestAlert = {
-                    bleService?.sendAlert("CALL", "Test Rider", "Incoming call test")
-                    lastAlert.value = "[CALL] Test Rider: Incoming call test"
-                }
+                onTestAlert = { bleService?.sendAlert("CALL", "Test Rider", "Incoming call") },
+                onClearCall = { bleService?.clearCallState() }
             )
         }
     }
@@ -164,7 +175,6 @@ class MainActivity : ComponentActivity() {
             fusedClient.requestLocationUpdates(req, object : LocationCallback() {
                 override fun onLocationResult(res: LocationResult) {
                     val loc = res.lastLocation ?: return
-                    // Ignore inaccurate indoor GPS fixes so parked speed stays 0
                     if (loc.accuracy > 18f) return
                     val mps = if (loc.hasSpeed() && loc.speed > 1.2f) loc.speed else 0f
                     val kmh = (mps * 3.6f).toInt().coerceAtMost(220)
@@ -193,7 +203,8 @@ private fun PulsarCockpitApp(
     lastAlert: String,
     onResetPeak: () -> Unit,
     onScanClick: () -> Unit,
-    onTestAlert: () -> Unit
+    onTestAlert: () -> Unit,
+    onClearCall: () -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     val context = LocalContext.current
@@ -209,7 +220,6 @@ private fun PulsarCockpitApp(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Clean Top Header (well below status bar clock & battery)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -258,7 +268,6 @@ private fun PulsarCockpitApp(
             }
         }
 
-        // Main Content Area
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -267,14 +276,13 @@ private fun PulsarCockpitApp(
         ) {
             when (selectedTab) {
                 0 -> CockpitTab(speed, peakSpeed, status, lastAlert, onResetPeak)
-                1 -> AlertsTab(notifEnabled, lastAlert, onTestAlert) {
+                1 -> AlertsTab(notifEnabled, lastAlert, onTestAlert, onClearCall) {
                     context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 }
                 2 -> BleTab(status, isLinked, onScanClick)
             }
         }
 
-        // Bottom Floating Pill Navigation
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -408,6 +416,7 @@ private fun AlertsTab(
     notifEnabled: Boolean,
     lastAlert: String,
     onTestAlert: () -> Unit,
+    onClearCall: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     Column(
@@ -473,13 +482,26 @@ private fun AlertsTab(
                 Spacer(Modifier.height(8.dp))
                 Text(text = lastAlert, color = TextPrimary, fontSize = 14.sp)
                 Spacer(Modifier.height(16.dp))
-                Button(
-                    onClick = onTestAlert,
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentRed),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(text = "SEND TEST CALL ALERT", fontWeight = FontWeight.Bold)
+                    Button(
+                        onClick = onTestAlert,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentRed),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(text = "TEST CALL", fontWeight = FontWeight.Bold)
+                    }
+                    Button(
+                        onClick = onClearCall,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A)),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(text = "CLEAR CALL", fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
