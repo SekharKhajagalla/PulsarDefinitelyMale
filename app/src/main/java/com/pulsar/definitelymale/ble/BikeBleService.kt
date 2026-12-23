@@ -43,6 +43,7 @@ class BikeBleService : Service() {
     override fun onCreate() {
         super.onCreate()
         startForeground(101, buildNotification("Ready to connect to PULSAR9779"))
+        tryAttachAlreadyConnected()
     }
 
     private fun buildNotification(text: String): Notification {
@@ -58,6 +59,36 @@ class BikeBleService : Service() {
             .build()
     }
 
+    private fun matchesPulsar(device: BluetoothDevice): Boolean {
+        val name = device.name.orEmpty()
+        return name.contains("PULSAR", ignoreCase = true) ||
+            name.contains("PULSOR", ignoreCase = true) ||
+            name.contains("BAJAJ", ignoreCase = true) ||
+            name.contains("9779", ignoreCase = true)
+    }
+
+    private fun tryAttachAlreadyConnected(): Boolean {
+        val bm = getSystemService(BluetoothManager::class.java) ?: return false
+        val alreadyConnected = try {
+            bm.getConnectedDevices(BluetoothProfile.GATT)
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val bike = alreadyConnected.firstOrNull { matchesPulsar(it) } ?: return false
+        stopScan()
+        val label = bike.name.orEmpty().ifBlank { bike.address }
+        _status.value = "ALREADY CONNECTED — LINKING $label..."
+        gatt?.close()
+        gatt = bike.connectGatt(
+            this@BikeBleService,
+            false,
+            gattCallback,
+            BluetoothDevice.TRANSPORT_LE
+        )
+        return true
+    }
+
     fun stopScan() {
         scanJob?.cancel()
         activeCallback?.let { cb ->
@@ -69,6 +100,8 @@ class BikeBleService : Service() {
 
     fun startScanAndConnect() {
         if (isScanning) return
+        if (tryAttachAlreadyConnected()) return
+
         val adapter = getSystemService(BluetoothManager::class.java)?.adapter ?: run {
             _status.value = "BLUETOOTH OFF"
             return
@@ -92,12 +125,7 @@ class BikeBleService : Service() {
                     it.uuid == OtcBleProtocol.SERVICE_UUID
                 } == true
 
-                if (hasOtcUuid ||
-                    name.contains("PULSAR", ignoreCase = true) ||
-                    name.contains("PULSOR", ignoreCase = true) ||
-                    name.contains("BAJAJ", ignoreCase = true) ||
-                    name.contains("9779", ignoreCase = true)
-                ) {
+                if (hasOtcUuid || matchesPulsar(result.device)) {
                     stopScan()
                     val label = name.ifBlank { result.device.address }
                     _status.value = "CONNECTING TO $label..."
