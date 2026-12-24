@@ -292,7 +292,6 @@ class BikeBleService : Service() {
     }
 
     fun tryAttachAlreadyConnected(): Boolean {
-        // Already linked and live? Sync UI state immediately.
         if (gatt != null && telemetryChar != null) {
             _isLinked.value = true
             val label = _connectedDeviceName.value.ifBlank { "PULSAR" }
@@ -499,6 +498,15 @@ class BikeBleService : Service() {
         val ch = missedCallChar ?: return
         val frame = OtcBleProtocol.buildMissedCallPacket(callerName, callerNumber)
         writeChar(g, ch, frame)
+    }
+
+    fun updateCallerNameFromNotification(name: String) {
+        val clean = name.trim()
+        if (clean.isBlank() || clean.equals("Incoming call", ignoreCase = true)) return
+        activeCallerName = clean
+        if (callMode == 0) callMode = 1
+        _callStateText.value = if (callMode == 2) "Active: $clean" else "Ringing: $clean"
+        sendTelemetryNow()
     }
 
     fun sendAlert(type: String, title: String, text: String) {
