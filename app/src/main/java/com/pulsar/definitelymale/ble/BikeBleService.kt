@@ -43,9 +43,11 @@ class BikeBleService : Service() {
     private var activeScanner: BluetoothLeScanner? = null
     private var activeCallback: ScanCallback? = null
     private var scanJob: Job? = null
+    private var startupJob: Job? = null
     private var heartbeatJob: Job? = null
     private var buttonPollJob: Job? = null
     private var isScanning = false
+    private var isGattBusy = false
     private var lastPolledHex = ""
 
     // Live telephony
@@ -154,6 +156,7 @@ class BikeBleService : Service() {
         } catch (_: Exception) {
         }
     }
+
     private fun updateNotification(text: String) {
         try {
             val nm = getSystemService(NotificationManager::class.java)
@@ -246,7 +249,7 @@ class BikeBleService : Service() {
                 if (wasRinging) {
                     missedCallCount = (missedCallCount + 1).coerceAtMost(99)
                     scope.launch {
-                        delay(300L)
+                        delay(350L)
                         sendMissedCall(missedName, missedNum)
                     }
                 }
@@ -387,19 +390,26 @@ class BikeBleService : Service() {
         return true
     }
 
+    private fun stopBackgroundJobs() {
+        startupJob?.cancel()
+        startupJob = null
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        buttonPollJob?.cancel()
+        buttonPollJob = null
+        isGattBusy = false
+    }
+
     private fun startHeartbeat() {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
             while (isActive && _isLinked.value) {
-                sendTelemetryNow()
+                if (!isGattBusy) {
+                    sendTelemetryNow()
+                }
                 delay(3000L)
             }
         }
-    }
-
-    private fun stopHeartbeat() {
-        heartbeatJob?.cancel()
-        heartbeatJob = null
     }
 
     private fun startButtonPolling() {
@@ -417,18 +427,18 @@ class BikeBleService : Service() {
         buttonPollJob = scope.launch {
             while (isActive && _isLinked.value) {
                 val g = gatt ?: break
-                try {
-                    g.readCharacteristic(ch)
-                } catch (_: Exception) {
+                if (!isGattBusy) {
+                    try {
+                        isGattBusy = true
+                        val started = g.readCharacteristic(ch)
+                        if (!started) isGattBusy = false
+                    } catch (_: Exception) {
+                        isGattBusy = false
+                    }
                 }
                 delay(700L)
             }
         }
-    }
-
-    private fun stopButtonPolling() {
-        buttonPollJob?.cancel()
-        buttonPollJob = null
     }
 
     private fun sendTelemetryNow() {
@@ -455,44 +465,51 @@ class BikeBleService : Service() {
         @Suppress("DEPRECATION")
         ch.value = data
         return try {
+            isGattBusy = true
             @Suppress("DEPRECATION")
-            g.writeCharacteristic(ch)
+            val ok = g.writeCharacteristic(ch)
+            if (!ok) isGattBusy = false
+            ok
         } catch (_: Exception) {
+            isGattBusy = false
             false
         }
     }
 
-    private fun subscribeAllNotifyChars(g: BluetoothGatt, svc: BluetoothGattService) {
+    private suspend fun subscribeAllNotifyCharsSequential(g: BluetoothGatt, svc: BluetoothGattService) {
         val notifyChars = svc.characteristics.filter {
             (it.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ||
                 (it.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
         }
 
-        scope.launch {
-            for (ch in notifyChars) {
-                try {
-                    g.setCharacteristicNotification(ch, true)
-                    val cccd = ch.getDescriptor(CCCD_UUID) ?: continue
-                    val isIndicate = (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) == 0
-                    val value = if (isIndicate) {
-                        BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
-                    } else {
-                        BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        g.writeDescriptor(cccd, value)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        cccd.value = value
-                        @Suppress("DEPRECATION")
-                        g.writeDescriptor(cccd)
-                    }
-                    delay(200L)
-                } catch (_: Exception) {
+        for (ch in notifyChars) {
+            if (!_isLinked.value || gatt != g) break
+            try {
+                g.setCharacteristicNotification(ch, true)
+                val cccd = ch.getDescriptor(CCCD_UUID) ?: continue
+                val isIndicate = (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) == 0
+                val value = if (isIndicate) {
+                    BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                } else {
+                    BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                 }
+                isGattBusy = true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    g.writeDescriptor(cccd, value)
+                } else {
+                    @Suppress("DEPRECATION")
+                    cccd.value = value
+                    @Suppress("DEPRECATION")
+                    g.writeDescriptor(cccd)
+                }
+                delay(300L)
+                isGattBusy = false
+            } catch (_: Exception) {
+                isGattBusy = false
             }
         }
     }
+
     private fun shortUuid(uuid: UUID): String {
         val s = uuid.toString().uppercase()
         return if (s.length >= 8) s.substring(4, 8) else s
@@ -509,7 +526,10 @@ class BikeBleService : Service() {
     fun stopScan() {
         scanJob?.cancel()
         activeCallback?.let { cb ->
-            try { activeScanner?.stopScan(cb) } catch (_: Exception) {}
+            try {
+                activeScanner?.stopScan(cb)
+            } catch (_: Exception) {
+            }
         }
         activeCallback = null
         isScanning = false
@@ -533,8 +553,7 @@ class BikeBleService : Service() {
             return
         }
 
-        stopHeartbeat()
-        stopButtonPolling()
+        stopBackgroundJobs()
         gatt?.close()
         gatt = null
         _isLinked.value = false
@@ -576,7 +595,7 @@ class BikeBleService : Service() {
         scanner.startScan(null, settings, callback)
 
         scanJob = scope.launch {
-            delay(15000)
+            delay(15000L)
             if (isScanning) {
                 stopScan()
                 _status.value = "NOT FOUND — TAP CONNECT"
@@ -585,8 +604,7 @@ class BikeBleService : Service() {
     }
 
     fun disconnect() {
-        stopHeartbeat()
-        stopButtonPolling()
+        stopBackgroundJobs()
         stopScan()
         gatt?.disconnect()
         gatt?.close()
@@ -602,10 +620,12 @@ class BikeBleService : Service() {
                 val label = g.device?.name.orEmpty().ifBlank { _connectedDeviceName.value.ifBlank { "PULSAR" } }
                 _connectedDeviceName.value = label
                 _status.value = "DISCOVERING $label..."
-                g.discoverServices()
+                scope.launch {
+                    delay(400L)
+                    if (gatt == g) g.discoverServices()
+                }
             } else {
-                stopHeartbeat()
-                stopButtonPolling()
+                stopBackgroundJobs()
                 g.close()
                 if (gatt == g) gatt = null
                 _isLinked.value = false
@@ -613,7 +633,6 @@ class BikeBleService : Service() {
                 updateNotification("Disconnected")
             }
         }
-
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 _status.value = "SERVICE ERROR ($status)"
@@ -630,8 +649,6 @@ class BikeBleService : Service() {
             alertsChar = svc.getCharacteristic(OtcBleProtocol.ALERTS_UUID)
             buttonChar = svc.getCharacteristic(BUTTON_EVENT_UUID)
 
-            subscribeAllNotifyChars(g, svc)
-
             g.device?.let { rememberConnectedDeviceOnActiveBike(it) }
 
             val label = g.device?.name.orEmpty().ifBlank { _connectedDeviceName.value.ifBlank { "PULSAR" } }
@@ -639,8 +656,36 @@ class BikeBleService : Service() {
             _isLinked.value = true
             _status.value = "CONNECTED TO $label"
             updateNotification("Connected to $label")
-            startHeartbeat()
-            startButtonPolling()
+
+            // Staggered startup so Android's BLE queue never collides
+            stopBackgroundJobs()
+            startupJob = scope.launch {
+                subscribeAllNotifyCharsSequential(g, svc)
+                delay(1500L)
+                if (_isLinked.value && gatt == g) {
+                    startHeartbeat()
+                }
+                delay(1000L)
+                if (_isLinked.value && gatt == g) {
+                    startButtonPolling()
+                }
+            }
+        }
+
+        override fun onDescriptorWrite(
+            g: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int
+        ) {
+            isGattBusy = false
+        }
+
+        override fun onCharacteristicWrite(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            isGattBusy = false
         }
 
         @Deprecated("Deprecated in API 33")
@@ -666,6 +711,7 @@ class BikeBleService : Service() {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            isGattBusy = false
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 @Suppress("DEPRECATION")
                 handleButtonBytes(characteristic.uuid, characteristic.value ?: return, "POLL")
@@ -678,6 +724,7 @@ class BikeBleService : Service() {
             value: ByteArray,
             status: Int
         ) {
+            isGattBusy = false
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 handleButtonBytes(characteristic.uuid, value, "POLL")
             }
@@ -751,8 +798,7 @@ class BikeBleService : Service() {
 
     override fun onDestroy() {
         unregisterTelephonyListeners()
-        stopHeartbeat()
-        stopButtonPolling()
+        stopBackgroundJobs()
         stopScan()
         scope.cancel()
         gatt?.close()
@@ -768,4 +814,3 @@ class BikeBleService : Service() {
         var instance: BikeBleService? = null
     }
 }
-    
