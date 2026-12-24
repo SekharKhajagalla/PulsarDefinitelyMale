@@ -43,36 +43,30 @@ object OtcBleProtocol {
 
     /**
      * 0210 - General Telemetry Heartbeat (89 bytes)
-     * Mapped from live PULSAR9779 tests:
-     *  byte[1] = active call / duration state (0 = idle, 3 = active call + timer)
+     *  byte[1] = active call / duration timer (0 = idle/ring, 3 = lifted call + timer)
      *  byte[2] = signal tower bars (0..4)
      *  byte[3] = battery bars (0..4)
      *  byte[4] = incoming call icon blink (0 = off, 3 = blink)
      */
     fun buildTelemetryFrame(
-        batteryPct: Int,
+        batteryBars: Int,
         signalBars: Int,
-        isCallActive: Boolean,
-        callerName: String
+        callMode: Int, // 0 = IDLE, 1 = RINGING (blink), 2 = LIFTED (duration)
+        callerName: String,
+        callerOffset: Int = 5
     ): ByteArray {
         val frame = ByteArray(89)
-        val batteryBars = when {
-            batteryPct >= 80 -> 4
-            batteryPct >= 55 -> 3
-            batteryPct >= 30 -> 2
-            batteryPct >= 10 -> 1
-            else -> 0
-        }
-
         frame[0] = 0x01.toByte()
-        frame[1] = if (isCallActive) 0x03.toByte() else 0x00.toByte()
+        frame[1] = if (callMode == 2) 0x03.toByte() else 0x00.toByte()
         frame[2] = signalBars.coerceIn(0, 4).toByte()
         frame[3] = batteryBars.coerceIn(0, 4).toByte()
-        frame[4] = if (isCallActive) 0x03.toByte() else 0x00.toByte()
+        frame[4] = if (callMode == 1 || callMode == 2) 0x03.toByte() else 0x00.toByte()
 
-        if (isCallActive && callerName.isNotBlank()) {
+        if (callMode > 0 && callerName.isNotBlank()) {
+            val safeOffset = callerOffset.coerceIn(5, 40)
             val callerBytes = asciiBytes(callerName, 32)
-            System.arraycopy(callerBytes, 0, frame, 5, callerBytes.size)
+            val copyLen = callerBytes.size.coerceAtMost(frame.size - safeOffset)
+            System.arraycopy(callerBytes, 0, frame, safeOffset, copyLen)
         }
         return frame
     }
