@@ -154,7 +154,6 @@ class BikeBleService : Service() {
         } catch (_: Exception) {
         }
     }
-
     private fun updateNotification(text: String) {
         try {
             val nm = getSystemService(NotificationManager::class.java)
@@ -242,7 +241,6 @@ class BikeBleService : Service() {
                 activeCallerName = ""
                 lastIncomingNumber = ""
                 _callStateText.value = "Idle"
-                // First clear the ringing/green-LED state on 0210
                 sendTelemetryNow()
 
                 if (wasRinging) {
@@ -255,7 +253,6 @@ class BikeBleService : Service() {
             }
         }
     }
-
     private fun registerTelephonyListeners() {
         val tm = getSystemService(TelephonyManager::class.java) ?: return
         telephonyManager = tm
@@ -496,7 +493,6 @@ class BikeBleService : Service() {
             }
         }
     }
-
     private fun shortUuid(uuid: UUID): String {
         val s = uuid.toString().uppercase()
         return if (s.length >= 8) s.substring(4, 8) else s
@@ -553,7 +549,142 @@ class BikeBleService : Service() {
                     it.uuid == OtcBleProtocol.SERVICE_UUID
                 } == true
 
-             fun sendMissedCall(callerName: String, callerNumber: String) {
+                if (matchesActiveBike(result.device) || (activeBike?.bleAddress.isNullOrBlank() && hasOtcUuid)) {
+                    stopScan()
+                    val label = name.ifBlank { result.device.address }
+                    _connectedDeviceName.value = label
+                    _status.value = "CONNECTING TO $label..."
+                    gatt = result.device.connectGatt(
+                        this@BikeBleService,
+                        false,
+                        gattCallback,
+                        BluetoothDevice.TRANSPORT_LE
+                    )
+                }
+            }
+
+            override fun onScanFailed(errorCode: Int) {
+                stopScan()
+                _status.value = "SCAN ERROR ($errorCode)"
+            }
+        }
+
+        activeCallback = callback
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .build()
+        scanner.startScan(null, settings, callback)
+
+        scanJob = scope.launch {
+            delay(15000)
+            if (isScanning) {
+                stopScan()
+                _status.value = "NOT FOUND — TAP CONNECT"
+            }
+        }
+    }
+
+    fun disconnect() {
+        stopHeartbeat()
+        stopButtonPolling()
+        stopScan()
+        gatt?.disconnect()
+        gatt?.close()
+        gatt = null
+        _isLinked.value = false
+        _status.value = "DISCONNECTED"
+        updateNotification("Disconnected")
+    }
+
+    private val gattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                val label = g.device?.name.orEmpty().ifBlank { _connectedDeviceName.value.ifBlank { "PULSAR" } }
+                _connectedDeviceName.value = label
+                _status.value = "DISCOVERING $label..."
+                g.discoverServices()
+            } else {
+                stopHeartbeat()
+                stopButtonPolling()
+                g.close()
+                if (gatt == g) gatt = null
+                _isLinked.value = false
+                _status.value = "DISCONNECTED"
+                updateNotification("Disconnected")
+            }
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                _status.value = "SERVICE ERROR ($status)"
+                return
+            }
+            val svc = g.getService(OtcBleProtocol.SERVICE_UUID)
+            if (svc == null) {
+                _status.value = "CONNECTED (NO OTC SERVICE)"
+                return
+            }
+            tbtChar = svc.getCharacteristic(OtcBleProtocol.TBT_NAV_UUID)
+            telemetryChar = svc.getCharacteristic(OtcBleProtocol.TELEMETRY_UUID)
+            missedCallChar = svc.getCharacteristic(OtcBleProtocol.MISSED_CALL_UUID)
+            alertsChar = svc.getCharacteristic(OtcBleProtocol.ALERTS_UUID)
+            buttonChar = svc.getCharacteristic(BUTTON_EVENT_UUID)
+
+            subscribeAllNotifyChars(g, svc)
+
+            g.device?.let { rememberConnectedDeviceOnActiveBike(it) }
+
+            val label = g.device?.name.orEmpty().ifBlank { _connectedDeviceName.value.ifBlank { "PULSAR" } }
+            _connectedDeviceName.value = label
+            _isLinked.value = true
+            _status.value = "CONNECTED TO $label"
+            updateNotification("Connected to $label")
+            startHeartbeat()
+            startButtonPolling()
+        }
+
+        @Deprecated("Deprecated in API 33")
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic
+        ) {
+            @Suppress("DEPRECATION")
+            handleButtonBytes(characteristic.uuid, characteristic.value ?: return, "RX")
+        }
+
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray
+        ) {
+            handleButtonBytes(characteristic.uuid, value, "RX")
+        }
+
+        @Deprecated("Deprecated in API 33")
+        override fun onCharacteristicRead(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                @Suppress("DEPRECATION")
+                handleButtonBytes(characteristic.uuid, characteristic.value ?: return, "POLL")
+            }
+        }
+
+        override fun onCharacteristicRead(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+            status: Int
+        ) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                handleButtonBytes(characteristic.uuid, value, "POLL")
+            }
+        }
+    }
+
+    fun sendMissedCall(callerName: String, callerNumber: String) {
         val g = gatt ?: return
         val ch = missedCallChar ?: return
         val frame = OtcBleProtocol.buildMissedCallPacket(callerName, callerNumber)
@@ -571,7 +702,6 @@ class BikeBleService : Service() {
         ) {
             return
         }
-        // Only attach a caller name when telephony actually reports a ringing/active call
         if (callMode == 0) return
 
         activeCallerName = clean
@@ -637,4 +767,5 @@ class BikeBleService : Service() {
         @Volatile
         var instance: BikeBleService? = null
     }
-            }
+}
+    
