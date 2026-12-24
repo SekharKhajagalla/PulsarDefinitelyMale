@@ -41,6 +41,15 @@ class BikeBleService : Service() {
     private val _lastAlert = MutableStateFlow("No alerts sent yet")
     val lastAlert = _lastAlert.asStateFlow()
 
+    private val _probeIndex = MutableStateFlow(0)
+    val probeIndex = _probeIndex.asStateFlow()
+
+    private val _probeValue = MutableStateFlow(3)
+    val probeValue = _probeValue.asStateFlow()
+
+    private val _probeStatus = MutableStateFlow("Ready to test byte 0 = 3")
+    val probeStatus = _probeStatus.asStateFlow()
+
     inner class LocalBinder : Binder() {
         fun getService(): BikeBleService = this@BikeBleService
     }
@@ -140,6 +149,40 @@ class BikeBleService : Service() {
             g.writeCharacteristic(ch)
         } catch (_: Exception) {
             false
+        }
+    }
+
+    fun stepProbeIndex(delta: Int) {
+        val next = (_probeIndex.value + delta).coerceIn(0, 15)
+        _probeIndex.value = next
+        _probeStatus.value = "Selected byte $next = ${_probeValue.value}"
+    }
+
+    fun stepProbeValue(delta: Int) {
+        val next = (_probeValue.value + delta).coerceIn(0, 4)
+        _probeValue.value = next
+        _probeStatus.value = "Selected byte ${_probeIndex.value} = $next"
+    }
+
+    fun fireProbePacket() {
+        val g = gatt
+        val ch = telemetryChar
+        val idx = _probeIndex.value
+        val v = _probeValue.value
+
+        if (g == null || ch == null) {
+            _probeStatus.value = "BLE NOT LINKED — CONNECT FIRST"
+            return
+        }
+
+        // Send a clean 89-byte 0210 packet with ONLY the selected byte set to v
+        val frame = ByteArray(89)
+        frame[idx] = v.toByte()
+        val ok = writeChar(g, ch, frame)
+        _probeStatus.value = if (ok) {
+            "SENT 0210: byte[$idx] = $v — check meter!"
+        } else {
+            "FAILED to send byte[$idx] = $v"
         }
     }
 
