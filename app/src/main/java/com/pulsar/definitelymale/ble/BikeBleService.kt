@@ -22,6 +22,7 @@ import com.pulsar.definitelymale.data.LocalGarageStore
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.UUID
 
 @SuppressLint("MissingPermission")
 class BikeBleService : Service() {
@@ -37,6 +38,7 @@ class BikeBleService : Service() {
     private var telemetryChar: BluetoothGattCharacteristic? = null
     private var alertsChar: BluetoothGattCharacteristic? = null
     private var missedCallChar: BluetoothGattCharacteristic? = null
+    private var buttonChar: BluetoothGattCharacteristic? = null
     private var activeScanner: BluetoothLeScanner? = null
     private var activeCallback: ScanCallback? = null
     private var scanJob: Job? = null
@@ -85,6 +87,9 @@ class BikeBleService : Service() {
 
     private val _navStatus = MutableStateFlow("Google Maps idle")
     val navStatus = _navStatus.asStateFlow()
+
+    private val _lastButtonHex = MutableStateFlow("Press a handlebar button...")
+    val lastButtonHex = _lastButtonHex.asStateFlow()
 
     inner class LocalBinder : Binder() {
         fun getService(): BikeBleService = this@BikeBleService
@@ -423,6 +428,30 @@ class BikeBleService : Service() {
         }
     }
 
+    private fun enableButtonNotifications(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
+        try {
+            g.setCharacteristicNotification(ch, true)
+            val cccd = ch.getDescriptor(CCCD_UUID) ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            } else {
+                @Suppress("DEPRECATION")
+                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                @Suppress("DEPRECATION")
+                g.writeDescriptor(cccd)
+            }
+            _lastButtonHex.value = "Listening on 0a10..."
+        } catch (_: Exception) {
+            _lastButtonHex.value = "0a10 notify failed"
+        }
+    }
+
+    private fun handleButtonPacket(data: ByteArray) {
+        if (data.isEmpty()) return
+        val hex = data.joinToString(" ") { "%02X".format(it) }
+        _lastButtonHex.value = "0a10 RX: $hex"
+    }
+
     fun stopScan() {
         scanJob?.cancel()
         activeCallback?.let { cb ->
@@ -506,6 +535,7 @@ class BikeBleService : Service() {
         gatt?.disconnect()
         gatt?.close()
         gatt = null
+        buttonChar = null
         _isLinked.value = false
         _status.value = "DISCONNECTED"
         updateNotification("Disconnected")
@@ -522,6 +552,7 @@ class BikeBleService : Service() {
                 stopHeartbeat()
                 g.close()
                 if (gatt == g) gatt = null
+                buttonChar = null
                 _isLinked.value = false
                 _status.value = "DISCONNECTED"
                 updateNotification("Disconnected")
@@ -542,6 +573,10 @@ class BikeBleService : Service() {
             telemetryChar = svc.getCharacteristic(OtcBleProtocol.TELEMETRY_UUID)
             missedCallChar = svc.getCharacteristic(OtcBleProtocol.MISSED_CALL_UUID)
             alertsChar = svc.getCharacteristic(OtcBleProtocol.ALERTS_UUID)
+            buttonChar = svc.characteristics.firstOrNull {
+                it.uuid.toString().contains("0a10", ignoreCase = true)
+            }
+            buttonChar?.let { enableButtonNotifications(g, it) }
 
             g.device?.let { rememberConnectedDeviceOnActiveBike(it) }
 
@@ -551,6 +586,27 @@ class BikeBleService : Service() {
             _status.value = "CONNECTED TO $label"
             updateNotification("Connected to $label")
             startHeartbeat()
+        }
+
+        @Deprecated("Deprecated in API 33")
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic
+        ) {
+            if (characteristic.uuid.toString().contains("0a10", ignoreCase = true)) {
+                @Suppress("DEPRECATION")
+                handleButtonPacket(characteristic.value ?: return)
+            }
+        }
+
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray
+        ) {
+            if (characteristic.uuid.toString().contains("0a10", ignoreCase = true)) {
+                handleButtonPacket(value)
+            }
         }
     }
 
@@ -621,6 +677,8 @@ class BikeBleService : Service() {
     }
 
     companion object {
+        private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
         @Volatile
         var instance: BikeBleService? = null
     }
