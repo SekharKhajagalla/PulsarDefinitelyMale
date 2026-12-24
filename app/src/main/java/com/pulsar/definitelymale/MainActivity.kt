@@ -1,6 +1,5 @@
 package com.pulsar.definitelymale
 
-import com.pulsar.definitelymale.ui.IntroScreen
 import android.Manifest
 import android.content.ComponentName
 import android.content.Context
@@ -45,6 +44,7 @@ import com.pulsar.definitelymale.data.BikeProfile
 import com.pulsar.definitelymale.data.FuelLog
 import com.pulsar.definitelymale.data.LocalGarageStore
 import com.pulsar.definitelymale.data.UserProfile
+import com.pulsar.definitelymale.ui.IntroScreen
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -92,10 +92,15 @@ class MainActivity : ComponentActivity() {
                     secondary = AccentGreen
                 )
             ) {
-                PulsarCockpitApp(
-                    service = bleService,
-                    onPermissionsGranted = { startAndBindBleService() }
-                )
+                var showIntro by remember { mutableStateOf(true) }
+                if (showIntro) {
+                    IntroScreen(onFinished = { showIntro = false })
+                } else {
+                    PulsarCockpitApp(
+                        service = bleService,
+                        onPermissionsGranted = { startAndBindBleService() }
+                    )
+                }
             }
         }
     }
