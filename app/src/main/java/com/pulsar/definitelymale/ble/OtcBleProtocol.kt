@@ -211,6 +211,8 @@ object OtcBleProtocol {
 
     /**
      * 0210 - General Status Packet V2 (89 bytes)
+     * Verified on PULSAR9779:
+     *   batBars = 0 -> 1 point, 1 -> 2 points, 2 -> 4 points (full), 3 -> empty
      */
     fun buildGeneralPacketV2(
         batteryPercent: Int,
@@ -236,10 +238,9 @@ object OtcBleProtocol {
         b[0] = ((volumeLevel.coerceIn(0, 15) and 0x0F) or headsetBit or 0xC0).toByte()
 
         val batBars = when {
-            batteryPercent >= 75 -> 3
-            batteryPercent >= 50 -> 2
-            batteryPercent >= 25 -> 1
-            else -> 0
+            batteryPercent >= 67 -> 2 // 4 points (Full)
+            batteryPercent >= 34 -> 1 // 2 points (Medium)
+            else -> 0                 // 1 point (Low)
         }
         val dndBit = if (isDndEnabled) 0x80 else 0
         b[1] = (dndBit or ((batBars and 0x03) shl 4) or (callState.value and 0x0F)).toByte()
@@ -351,7 +352,7 @@ object OtcBleProtocol {
      */
     fun buildAlertPacket(
         senderName: String,
-        alertType: AlertType = AlertType.WHATSAPP
+        alertType: AlertType = AlertType.SMS
     ): ByteArray {
         val packet = ByteArray(ALERT_PACKET_SIZE)
         packet[0] = alertType.value
@@ -477,14 +478,10 @@ object OtcBleProtocol {
     }
 
     fun buildAlertFrame(type: String, title: String, text: String): ByteArray {
-        val alertType = if (type.equals("SMS", ignoreCase = true)) {
-            AlertType.SMS
-        } else {
-            AlertType.WHATSAPP
-        }
+        // Send AlertType.SMS (1) for both SMS and WhatsApp so monochrome LCD lights the envelope icon
         return buildAlertPacket(
             senderName = title.ifBlank { text },
-            alertType = alertType
+            alertType = AlertType.SMS
         )
     }
 }
