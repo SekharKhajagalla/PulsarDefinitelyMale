@@ -18,6 +18,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -39,7 +40,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.pulsar.definitelymale.ble.BikeBleService
+import com.pulsar.definitelymale.data.BikeProfile
+import com.pulsar.definitelymale.data.FuelLog
+import com.pulsar.definitelymale.data.LocalGarageStore
+import com.pulsar.definitelymale.data.UserProfile
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 // Cockpit Theme Palette
@@ -148,7 +156,9 @@ private fun PulsarCockpitApp(
     onPermissionsGranted: () -> Unit
 ) {
     val context = LocalContext.current
+    val store = remember { LocalGarageStore(context).also { it.ensureDefaultProfile() } }
     var currentTab by remember { mutableStateOf(CockpitTab.HOME) }
+    var storeTick by remember { mutableIntStateOf(0) }
 
     val requiredPermissions = remember {
         buildList {
@@ -187,6 +197,7 @@ private fun PulsarCockpitApp(
     val isLinked by (service?.isLinked ?: remember { MutableStateFlow(false) }).collectAsState()
     val status by (service?.status ?: remember { MutableStateFlow("INITIALIZING...") }).collectAsState()
     val deviceName by (service?.connectedDeviceName ?: remember { MutableStateFlow("") }).collectAsState()
+    val activeBikeLabel by (service?.activeBikeLabel ?: remember { MutableStateFlow("My NS200") }).collectAsState()
     val batteryPct by (service?.batteryPercent ?: remember { MutableStateFlow(0) }).collectAsState()
     val batteryBars by (service?.batteryBars ?: remember { MutableStateFlow(0) }).collectAsState()
     val signalBars by (service?.signalBars ?: remember { MutableStateFlow(0) }).collectAsState()
@@ -254,19 +265,18 @@ private fun PulsarCockpitApp(
             ) {
                 Column {
                     Text(
-                        text = "PULSAR RIDE CONNECT",
+                        text = "PULSAR DEFINITELY MALE",
                         color = Color.White,
-                        fontSize = 20.sp,
+                        fontSize = 18.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 1.sp
+                        letterSpacing = 0.8.sp
                     )
                     Text(
-                        text = if (deviceName.isNotBlank()) "Cluster: $deviceName" else "Definitely Male Edition",
+                        text = activeBikeLabel,
                         color = TextMuted,
                         fontSize = 12.sp
                     )
                 }
-                // Live Pill Badge
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = statusColor.copy(alpha = 0.14f),
@@ -315,10 +325,20 @@ private fun PulsarCockpitApp(
                     }
                 )
 
-                CockpitTab.GARAGE -> GarageTrackerTab(context)
+                CockpitTab.GARAGE -> GarageTrackerTab(
+                    store = store,
+                    storeTick = storeTick,
+                    onStoreChanged = { storeTick++ },
+                    onSwitchBike = { bikeId ->
+                        store.activeBikeId = bikeId
+                        storeTick++
+                        service?.switchActiveBike(bikeId)
+                    }
+                )
 
                 CockpitTab.SETUP -> SetupTab(
                     context = context,
+                    store = store,
                     isLinked = isLinked,
                     deviceName = deviceName,
                     onRequestPermissions = { permLauncher.launch(requiredPermissions) },
@@ -357,7 +377,6 @@ private fun HomeTab(
         label = "pulseAlpha"
     )
 
-    // Hero Connection Card
     Card(
         shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.cardColors(containerColor = SurfaceCard),
@@ -436,7 +455,6 @@ private fun HomeTab(
         }
     }
 
-    // Visual Telemetry Gauges
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -461,7 +479,6 @@ private fun HomeTab(
         )
     }
 
-    // Live Call Card
     val isCallActive = !callState.equals("Idle", ignoreCase = true)
     Card(
         shape = RoundedCornerShape(18.dp),
@@ -493,7 +510,6 @@ private fun HomeTab(
         }
     }
 
-    // Riding Quote Card
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = SurfaceElevated),
@@ -604,114 +620,344 @@ private fun NavAndAlertsTab(
 }
 
 @Composable
-private fun GarageTrackerTab(context: Context) {
-    val prefs = remember { context.getSharedPreferences("pulsar_garage", Context.MODE_PRIVATE) }
+private fun GarageTrackerTab(
+    store: LocalGarageStore,
+    storeTick: Int,
+    onStoreChanged: () -> Unit,
+    onSwitchBike: (String) -> Unit
+) {
+    val users = remember(storeTick) { store.getUsers() }
+    val activeUser = remember(storeTick, users) {
+        users.firstOrNull { it.id == store.activeUserId } ?: users.firstOrNull()
+    }
+    val userBikes = remember(storeTick, activeUser) {
+        if (activeUser != null) store.getBikes(activeUser.id) else store.getBikes()
+    }
+    val activeBike = remember(storeTick, userBikes) {
+        userBikes.firstOrNull { it.id == store.activeBikeId } ?: userBikes.firstOrNull()
+    }
+    val logs = remember(storeTick, activeBike) {
+        activeBike?.let { store.getFuelLogs(it.id) } ?: emptyList()
+    }
+
+    var showAddUserDialog by remember { mutableStateOf(false) }
+    var showAddBikeDialog by remember { mutableStateOf(false) }
     var odoInput by remember { mutableStateOf("") }
     var fuelInput by remember { mutableStateOf("") }
+    var priceInput by remember { mutableStateOf("109") }
 
-    var lastOdo by remember { mutableStateOf(prefs.getFloat("last_odo", 0f)) }
-    var lastMileage by remember { mutableStateOf(prefs.getFloat("last_mileage", 40f)) }
-    var tankSize by remember { mutableStateOf(prefs.getFloat("tank_size", 12f)) }
-
-    val estDte = (lastMileage * tankSize).roundToInt()
-
+    // Users & Bikes Switcher Card
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-        border = BorderStroke(1.dp, BorderSubtle),
+        border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.3f)),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text("MILEAGE & DTE ESTIMATE", color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("LAST MILEAGE", color = TextMuted, fontSize = 11.sp)
-                    Text("${lastMileage.roundToInt()} km/L", color = AccentGreen, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("FULL TANK RANGE", color = TextMuted, fontSize = 11.sp)
-                    Text("~$estDte km", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
+                Text("RIDER & BIKE PROFILES", color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "+ User",
+                        color = AccentGreen,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable { showAddUserDialog = true }
+                    )
+                    Text(
+                        text = "+ Bike",
+                        color = AccentCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable { showAddBikeDialog = true }
+                    )
                 }
             }
-            Text(
-                "Last logged odometer: ${lastOdo.roundToInt()} km (BLE cluster doesn't broadcast fuel/km, so log fills here).",
-                color = TextMuted,
-                fontSize = 11.sp
-            )
+
+            // User chips
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                users.forEach { user ->
+                    val selected = user.id == activeUser?.id
+                    FilterChip(
+                        selected = selected,
+                        onClick = {
+                            store.activeUserId = user.id
+                            val firstBike = store.getBikes(user.id).firstOrNull()
+                            if (firstBike != null) onSwitchBike(firstBike.id) else onStoreChanged()
+                        },
+                        label = { Text(user.name, fontSize = 12.sp) }
+                    )
+                }
+            }
+
+            // Bike list
+            userBikes.forEach { bike ->
+                val isSelected = bike.id == activeBike?.id
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isSelected) SurfaceElevated else Color.Transparent,
+                    border = BorderStroke(1.dp, if (isSelected) AccentGreen else BorderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSwitchBike(bike.id) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = bike.nickname,
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "${bike.model} • ${bike.bleName.ifBlank { "No BLE name" }} • ${bike.tankCapacityLiters.roundToInt()}L tank",
+                                color = TextMuted,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Text(
+                            text = if (isSelected) "ACTIVE" else "SELECT",
+                            color = if (isSelected) AccentGreen else AccentCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+            }
         }
     }
 
-    Card(
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-        border = BorderStroke(1.dp, BorderSubtle),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+    // Active Bike Mileage Summary
+    if (activeBike != null) {
+        val estDte = (activeBike.lastMileageKmpl * activeBike.tankCapacityLiters).roundToInt()
+        val serviceLeft = (activeBike.nextServiceOdoKm - activeBike.lastOdometerKm).roundToInt().coerceAtLeast(0)
+
+        Card(
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+            border = BorderStroke(1.dp, BorderSubtle),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Text("LOG FUEL FILL", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-            OutlinedTextField(
-                value = odoInput,
-                onValueChange = { odoInput = it },
-                label = { Text("Current Odometer (km)") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
-                value = fuelInput,
-                onValueChange = { fuelInput = it },
-                label = { Text("Fuel Filled (Liters)") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Button(
-                onClick = {
-                    val newOdo = odoInput.toFloatOrNull() ?: return@Button
-                    val liters = fuelInput.toFloatOrNull() ?: return@Button
-                    if (liters > 0f && newOdo > 0f) {
-                        val mileage = if (lastOdo > 0f && newOdo > lastOdo) {
-                            (newOdo - lastOdo) / liters
-                        } else {
-                            lastMileage
-                        }
-                        lastOdo = newOdo
-                        lastMileage = mileage
-                        prefs.edit()
-                            .putFloat("last_odo", newOdo)
-                            .putFloat("last_mileage", mileage)
-                            .apply()
-                        odoInput = ""
-                        fuelInput = ""
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("${activeBike.nickname.uppercase()} STATS", color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("MILEAGE", color = TextMuted, fontSize = 11.sp)
+                        Text("${activeBike.lastMileageKmpl.roundToInt()} km/L", color = AccentGreen, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
                     }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = AccentGreen),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth().height(46.dp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("EST. RANGE", color = TextMuted, fontSize = 11.sp)
+                        Text("~$estDte km", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("NEXT SVC", color = TextMuted, fontSize = 11.sp)
+                        Text("$serviceLeft km", color = AccentAmber, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+                    }
+                }
+                Text(
+                    "Last logged odometer: ${activeBike.lastOdometerKm.roundToInt()} km",
+                    color = TextMuted,
+                    fontSize = 11.sp
+                )
+            }
+        }
+
+        // Fuel Fill Form
+        Card(
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+            border = BorderStroke(1.dp, BorderSubtle),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("LOG FUEL FILL", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                OutlinedTextField(
+                    value = odoInput,
+                    onValueChange = { odoInput = it },
+                    label = { Text("Current Odometer (km)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = fuelInput,
+                        onValueChange = { fuelInput = it },
+                        label = { Text("Liters Filled") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = priceInput,
+                        onValueChange = { priceInput = it },
+                        label = { Text("₹ / Liter") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Button(
+                    onClick = {
+                        val odo = odoInput.toFloatOrNull() ?: return@Button
+                        val liters = fuelInput.toFloatOrNull() ?: return@Button
+                        val price = priceInput.toFloatOrNull() ?: 0f
+                        if (store.addFuelLog(activeBike.id, odo, liters, price) != null) {
+                            odoInput = ""
+                            fuelInput = ""
+                            onStoreChanged()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentGreen),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().height(46.dp)
+                ) {
+                    Text("SAVE FILL & CALCULATE", color = Color.Black, fontWeight = FontWeight.ExtraBold)
+                }
+            }
+        }
+
+        // Recent Fuel History
+        if (logs.isNotEmpty()) {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = BorderStroke(1.dp, BorderSubtle),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Text("SAVE FILL & CALCULATE", color = Color.Black, fontWeight = FontWeight.ExtraBold)
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("RECENT FUEL LOGS", color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    val fmt = remember { SimpleDateFormat("dd MMM", Locale.getDefault()) }
+                    logs.take(5).forEach { log: FuelLog ->
+                        val cost = (log.liters * log.pricePerLiter).roundToInt()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                "${fmt.format(Date(log.timestampMs))} • ${log.odometerKm.roundToInt()} km (${log.liters}L)",
+                                color = Color.White,
+                                fontSize = 12.sp
+                            )
+                            Text(
+                                "${log.mileageKmpl.roundToInt()} km/L • ₹$cost",
+                                color = AccentGreen,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
             }
         }
     }
+
+    if (showAddUserDialog) {
+        AddUserDialog(
+            onDismiss = { showAddUserDialog = false },
+            onSave = { name, phone ->
+                val user = UserProfile(name = name, emergencyPhone = phone)
+                store.saveUser(user)
+                store.activeUserId = user.id
+                showAddUserDialog = false
+                onStoreChanged()
+            }
+        )
+    }
+
+    if (showAddBikeDialog && activeUser != null) {
+        AddBikeDialog(
+            onDismiss = { showAddBikeDialog = false },
+            onSave = { nickname, model, bleName, tank ->
+                val bike = BikeProfile(
+                    userId = activeUser.id,
+                    nickname = nickname,
+                    model = model,
+                    bleName = bleName,
+                    tankCapacityLiters = tank
+                )
+                store.saveBike(bike)
+                showAddBikeDialog = false
+                onSwitchBike(bike.id)
+            }
+        )
+    }
+}
+
+@Composable
+private fun AddUserDialog(onDismiss: () -> Unit, onSave: (String, String) -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var phone by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add Rider Profile") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Rider Name") }, singleLine = true)
+                OutlinedTextField(value = phone, onValueChange = { phone = it }, label = { Text("Emergency Phone (optional)") }, singleLine = true)
+            }
+        },
+        confirmButton = {
+            Button(onClick = { if (name.isNotBlank()) onSave(name.trim(), phone.trim()) }) {
+                Text("Save")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun AddBikeDialog(onDismiss: () -> Unit, onSave: (String, String, String, Float) -> Unit) {
+    var nickname by remember { mutableStateOf("") }
+    var model by remember { mutableStateOf("Pulsar 150") }
+    var bleName by remember { mutableStateOf("") }
+    var tank by remember { mutableStateOf("15") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add Bike Profile") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(value = nickname, onValueChange = { nickname = it }, label = { Text("Nickname (e.g. Mentor 150)") }, singleLine = true)
+                OutlinedTextField(value = model, onValueChange = { model = it }, label = { Text("Model") }, singleLine = true)
+                OutlinedTextField(value = bleName, onValueChange = { bleName = it }, label = { Text("BLE Name (e.g. PULSAR9779)") }, singleLine = true)
+                OutlinedTextField(
+                    value = tank,
+                    onValueChange = { tank = it },
+                    label = { Text("Tank Capacity (Liters)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                if (nickname.isNotBlank()) {
+                    onSave(nickname.trim(), model.trim(), bleName.trim(), tank.toFloatOrNull() ?: 12f)
+                }
+            }) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
 }
 
 @Composable
 private fun SetupTab(
     context: Context,
+    store: LocalGarageStore,
     isLinked: Boolean,
     deviceName: String,
     onRequestPermissions: () -> Unit,
     onOpenNotifSettings: () -> Unit
 ) {
+    val activeBike = store.getActiveBike()
     val btGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
     } else true
@@ -730,6 +976,20 @@ private fun SetupTab(
             StatusRow("Phone State (Calls & Signal)", phoneGranted)
             StatusRow("Contacts (Caller Name Lookup)", contactsGranted)
             StatusRow("Bike BLE Link (${deviceName.ifBlank { "PULSAR" }})", isLinked)
+        }
+    }
+
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+        border = BorderStroke(1.dp, BorderSubtle),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("ACTIVE BIKE BLE INFO", color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Text("Name: ${activeBike?.nickname ?: "—"} (${activeBike?.model ?: "—"})", color = Color.White, fontSize = 13.sp)
+            Text("BLE ID: ${activeBike?.bleName?.ifBlank { "Auto" } ?: "Auto"}", color = TextMuted, fontSize = 12.sp)
+            Text("Saved MAC: ${activeBike?.bleAddress?.ifBlank { "Will auto-save on connect" } ?: "—"}", color = TextMuted, fontSize = 12.sp)
         }
     }
 
