@@ -8,10 +8,17 @@ class BikeNotificationListener : NotificationListenerService() {
 
     companion object {
         var onAlertReceived: ((type: String, title: String, text: String) -> Unit)? = null
+        var onCallEnded: (() -> Unit)? = null
         var onNavUpdate: ((title: String, text: String) -> Unit)? = null
 
         private var lastKey: String = ""
         private var lastTime: Long = 0L
+    }
+
+    private fun isCallPackage(pkg: String): Boolean {
+        return pkg.contains("dialer", ignoreCase = true) ||
+            pkg.contains("telecom", ignoreCase = true) ||
+            pkg.contains("incallui", ignoreCase = true)
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
@@ -33,10 +40,13 @@ class BikeNotificationListener : NotificationListenerService() {
             pkg == "com.google.android.apps.maps" || pkg == "com.waze" -> {
                 onNavUpdate?.invoke(title, text)
             }
-            pkg.contains("dialer", ignoreCase = true) ||
-                pkg.contains("telecom", ignoreCase = true) ||
-                pkg.contains("incallui", ignoreCase = true) -> {
-                onAlertReceived?.invoke("CALL", title, text.ifBlank { "Incoming call" })
+            isCallPackage(pkg) -> {
+                val lower = text.lowercase()
+                if (lower.contains("ended") || lower.contains("missed") || lower.contains("declined")) {
+                    onCallEnded?.invoke()
+                } else {
+                    onAlertReceived?.invoke("CALL", title, text.ifBlank { "Incoming call" })
+                }
             }
             pkg == "com.whatsapp" || pkg == "com.whatsapp.w4b" -> {
                 if (!title.equals("WhatsApp", ignoreCase = true)) {
@@ -48,6 +58,13 @@ class BikeNotificationListener : NotificationListenerService() {
                 pkg.contains("messaging", ignoreCase = true) -> {
                 onAlertReceived?.invoke("SMS", title, text.ifBlank { "New SMS" })
             }
+        }
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        val pkg = sbn.packageName ?: return
+        if (isCallPackage(pkg)) {
+            onCallEnded?.invoke()
         }
     }
 }
