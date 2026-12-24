@@ -29,7 +29,8 @@ class BikeBleService : Service() {
     private var heartbeatJob: Job? = null
     private var isScanning = false
 
-    private var activeCall = false
+    // 0 = IDLE, 1 = RINGING (blink only), 2 = LIFTED (duration timer)
+    private var callMode = 0
     private var activeCallerName = ""
 
     private val _status = MutableStateFlow("DISCONNECTED")
@@ -41,13 +42,31 @@ class BikeBleService : Service() {
     private val _lastAlert = MutableStateFlow("No alerts sent yet")
     val lastAlert = _lastAlert.asStateFlow()
 
+    private val _heartbeatPaused = MutableStateFlow(false)
+    val heartbeatPaused = _heartbeatPaused.asStateFlow()
+
+    private val _testBatteryBars = MutableStateFlow(3)
+    val testBatteryBars = _testBatteryBars.asStateFlow()
+
+    private val _testSignalBars = MutableStateFlow(4)
+    val testSignalBars = _testSignalBars.asStateFlow()
+
+    private val _useManualLevels = MutableStateFlow(false)
+    val useManualLevels = _useManualLevels.asStateFlow()
+
+    private val _callerOffset = MutableStateFlow(5)
+    val callerOffset = _callerOffset.asStateFlow()
+
+    private val _probeTarget = MutableStateFlow("0410")
+    val probeTarget = _probeTarget.asStateFlow()
+
     private val _probeIndex = MutableStateFlow(0)
     val probeIndex = _probeIndex.asStateFlow()
 
     private val _probeValue = MutableStateFlow(3)
     val probeValue = _probeValue.asStateFlow()
 
-    private val _probeStatus = MutableStateFlow("Ready to test byte 0 = 3")
+    private val _probeStatus = MutableStateFlow("Ready to test 0410 byte[0] = 3")
     val probeStatus = _probeStatus.asStateFlow()
 
     inner class LocalBinder : Binder() {
@@ -75,9 +94,16 @@ class BikeBleService : Service() {
             .build()
     }
 
-    private fun getPhoneBattery(): Int {
-        val bm = getSystemService(BatteryManager::class.java) ?: return 80
-        return bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100)
+    private fun getPhoneBatteryBars(): Int {
+        val bm = getSystemService(BatteryManager::class.java) ?: return 3
+        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100)
+        return when {
+            pct >= 80 -> 4
+            pct >= 55 -> 3
+            pct >= 30 -> 2
+            pct >= 10 -> 1
+            else -> 0
+        }
     }
 
     private fun matchesPulsar(device: BluetoothDevice): Boolean {
@@ -114,7 +140,9 @@ class BikeBleService : Service() {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
             while (isActive && _isLinked.value) {
-                sendTelemetryNow()
+                if (!_heartbeatPaused.value) {
+                    sendTelemetryNow()
+                }
                 delay(3000L)
             }
         }
@@ -128,11 +156,14 @@ class BikeBleService : Service() {
     private fun sendTelemetryNow() {
         val g = gatt ?: return
         val ch = telemetryChar ?: return
+        val bat = if (_useManualLevels.value) _testBatteryBars.value else getPhoneBatteryBars()
+        val sig = if (_useManualLevels.value) _testSignalBars.value else 4
         val frame = OtcBleProtocol.buildTelemetryFrame(
-            batteryPct = getPhoneBattery(),
-            signalBars = 4,
-            isCallActive = activeCall,
-            callerName = activeCallerName
+            batteryBars = bat,
+            signalBars = sig,
+            callMode = callMode,
+            callerName = activeCallerName,
+            callerOffset = _callerOffset.value
         )
         writeChar(g, ch, frame)
     }
@@ -152,37 +183,113 @@ class BikeBleService : Service() {
         }
     }
 
+    // --- Call Test Controls ---
+    fun triggerIncomingCallTest(name: String = "Test Rider") {
+        callMode = 1
+        activeCallerName = name
+        _heartbeatPaused.value = false
+        sendTelemetryNow()
+        _lastAlert.value = "RINGING: $name (offset ${_callerOffset.value})"
+    }
+
+    fun triggerLiftCallTest() {
+        callMode = 2
+        if (activeCallerName.isBlank()) activeCallerName = "Test Rider"
+        _heartbeatPaused.value = false
+        sendTelemetryNow()
+        _lastAlert.value = "CALL LIFTED (DURATION): $activeCallerName"
+    }
+
+    fun clearCallState() {
+        callMode = 0
+        activeCallerName = ""
+        _heartbeatPaused.value = false
+        sendTelemetryNow()
+        _lastAlert.value = "Call cleared"
+    }
+
+    fun stepCallerOffset(delta: Int) {
+        val next = (_callerOffset.value + delta).coerceIn(5, 25)
+        _callerOffset.value = next
+        _lastAlert.value = "Caller name offset set to byte[$next]"
+    }
+
+    // --- Battery & Tower Controls ---
+    fun stepTestBattery(delta: Int) {
+        _useManualLevels.value = true
+        val next = (_testBatteryBars.value + delta).coerceIn(0, 4)
+        _testBatteryBars.value = next
+        _heartbeatPaused.value = false
+        sendTelemetryNow()
+        _probeStatus.value = "Sent manual Battery = $next bars"
+    }
+
+    fun stepTestSignal(delta: Int) {
+        _useManualLevels.value = true
+        val next = (_testSignalBars.value + delta).coerceIn(0, 4)
+        _testSignalBars.value = next
+        _heartbeatPaused.value = false
+        sendTelemetryNow()
+        _probeStatus.value = "Sent manual Tower = $next bars"
+    }
+
+    fun resetToAutoLevels() {
+        _useManualLevels.value = false
+        _heartbeatPaused.value = false
+        sendTelemetryNow()
+        _probeStatus.value = "Switched back to Auto Phone Battery"
+    }
+
+    // --- Byte Calibrator Controls ---
+    fun toggleHeartbeatPause() {
+        val paused = !_heartbeatPaused.value
+        _heartbeatPaused.value = paused
+        _probeStatus.value = if (paused) {
+            "Heartbeat PAUSED — test packets stay on meter"
+        } else {
+            "Heartbeat RUNNING (every 3s)"
+        }
+    }
+
+    fun toggleProbeTarget() {
+        val next = if (_probeTarget.value == "0410") "0210" else "0410"
+        _probeTarget.value = next
+        _probeStatus.value = "Target $next: byte[${_probeIndex.value}] = ${_probeValue.value}"
+    }
+
     fun stepProbeIndex(delta: Int) {
         val next = (_probeIndex.value + delta).coerceIn(0, 15)
         _probeIndex.value = next
-        _probeStatus.value = "Selected byte $next = ${_probeValue.value}"
+        _probeStatus.value = "Target ${_probeTarget.value}: byte[$next] = ${_probeValue.value}"
     }
 
     fun stepProbeValue(delta: Int) {
         val next = (_probeValue.value + delta).coerceIn(0, 4)
         _probeValue.value = next
-        _probeStatus.value = "Selected byte ${_probeIndex.value} = $next"
+        _probeStatus.value = "Target ${_probeTarget.value}: byte[${_probeIndex.value}] = $next"
     }
 
     fun fireProbePacket() {
         val g = gatt
-        val ch = telemetryChar
+        val target = _probeTarget.value
+        val ch = if (target == "0210") telemetryChar else alertsChar
         val idx = _probeIndex.value
         val v = _probeValue.value
 
         if (g == null || ch == null) {
-            _probeStatus.value = "BLE NOT LINKED — CONNECT FIRST"
+            _probeStatus.value = "BLE NOT LINKED (missing $target char)"
             return
         }
 
-        // Send a clean 89-byte 0210 packet with ONLY the selected byte set to v
-        val frame = ByteArray(89)
+        _heartbeatPaused.value = true
+        val size = if (target == "0210") 89 else 48
+        val frame = ByteArray(size)
         frame[idx] = v.toByte()
         val ok = writeChar(g, ch, frame)
         _probeStatus.value = if (ok) {
-            "SENT 0210: byte[$idx] = $v — check meter!"
+            "SENT $target: byte[$idx] = $v (HB paused)"
         } else {
-            "FAILED to send byte[$idx] = $v"
+            "FAILED to send $target byte[$idx] = $v"
         }
     }
 
@@ -319,8 +426,9 @@ class BikeBleService : Service() {
         val ch = alertsChar
 
         if (type.equals("CALL", ignoreCase = true)) {
-            activeCall = true
+            callMode = 1
             activeCallerName = title.ifBlank { "Incoming" }
+            _heartbeatPaused.value = false
             sendTelemetryNow()
         }
 
@@ -332,13 +440,6 @@ class BikeBleService : Service() {
         val frame = OtcBleProtocol.buildAlertFrame(type, title, text)
         val ok = writeChar(g, ch, frame)
         _lastAlert.value = if (ok) "$summary | TX SENT" else "$summary | TX FAILED"
-    }
-
-    fun clearCallState() {
-        activeCall = false
-        activeCallerName = ""
-        sendTelemetryNow()
-        _lastAlert.value = "Call state cleared"
     }
 
     override fun onDestroy() {
