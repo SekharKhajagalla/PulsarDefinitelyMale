@@ -17,6 +17,8 @@ import android.telephony.SignalStrength
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
+import com.pulsar.definitelymale.data.BikeProfile
+import com.pulsar.definitelymale.data.LocalGarageStore
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,6 +28,9 @@ class BikeBleService : Service() {
 
     private val binder = LocalBinder()
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    private lateinit var store: LocalGarageStore
+    private var activeBike: BikeProfile? = null
 
     private var gatt: BluetoothGatt? = null
     private var tbtChar: BluetoothGattCharacteristic? = null
@@ -60,6 +65,9 @@ class BikeBleService : Service() {
     private val _connectedDeviceName = MutableStateFlow("")
     val connectedDeviceName = _connectedDeviceName.asStateFlow()
 
+    private val _activeBikeLabel = MutableStateFlow("My NS200")
+    val activeBikeLabel = _activeBikeLabel.asStateFlow()
+
     private val _batteryPercent = MutableStateFlow(0)
     val batteryPercent = _batteryPercent.asStateFlow()
 
@@ -87,20 +95,39 @@ class BikeBleService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        startForegroundSafe("Ready to connect to Pulsar cluster")
+        store = LocalGarageStore(applicationContext)
+        store.ensureDefaultProfile()
+        reloadActiveBike()
+
+        startForegroundSafe("Ready to connect to ${_activeBikeLabel.value}")
         updateBatterySnapshot()
         registerTelephonyListeners()
         tryAttachAlreadyConnected()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        reloadActiveBike()
         startForegroundSafe(
-            if (_isLinked.value) "Connected to ${_connectedDeviceName.value}" else "Pulsar BLE active"
+            if (_isLinked.value) "Connected to ${_connectedDeviceName.value}"
+            else "Ready for ${_activeBikeLabel.value}"
         )
         if (!_isLinked.value) {
             tryAttachAlreadyConnected()
         }
         return START_STICKY
+    }
+
+    private fun reloadActiveBike() {
+        activeBike = store.getActiveBike()
+        _activeBikeLabel.value = activeBike?.let { "${it.nickname} (${it.bleName.ifBlank { it.model }})" }
+            ?: "Pulsar Cluster"
+    }
+
+    fun switchActiveBike(bikeId: String) {
+        store.activeBikeId = bikeId
+        reloadActiveBike()
+        disconnect()
+        startScanAndConnect()
     }
 
     private fun startForegroundSafe(text: String) {
@@ -275,6 +302,7 @@ class BikeBleService : Service() {
     }
 
     fun refreshPermissionsAndListeners() {
+        reloadActiveBike()
         unregisterTelephonyListeners()
         registerTelephonyListeners()
         updateBatterySnapshot()
@@ -283,18 +311,48 @@ class BikeBleService : Service() {
         }
     }
 
-    private fun matchesPulsar(device: BluetoothDevice): Boolean {
-        val name = device.name.orEmpty()
-        return name.contains("PULSAR", ignoreCase = true) ||
-            name.contains("PULSOR", ignoreCase = true) ||
-            name.contains("BAJAJ", ignoreCase = true) ||
-            name.contains("9779", ignoreCase = true)
+    private fun matchesActiveBike(device: BluetoothDevice): Boolean {
+        val target = activeBike
+        val devAddr = device.address.orEmpty()
+        val devName = device.name.orEmpty()
+
+        // 1. Exact saved MAC address match (fastest & most reliable)
+        if (target != null && target.bleAddress.isNotBlank() &&
+            devAddr.equals(target.bleAddress, ignoreCase = true)
+        ) {
+            return true
+        }
+
+        // 2. Saved BLE device name match
+        if (target != null && target.bleName.isNotBlank() &&
+            devName.contains(target.bleName, ignoreCase = true)
+        ) {
+            return true
+        }
+
+        // 3. Generic Bajaj / Pulsar fallback
+        return devName.contains("PULSAR", ignoreCase = true) ||
+            devName.contains("PULSOR", ignoreCase = true) ||
+            devName.contains("BAJAJ", ignoreCase = true) ||
+            devName.contains("9779", ignoreCase = true)
+    }
+
+    private fun rememberConnectedDeviceOnActiveBike(device: BluetoothDevice) {
+        val target = activeBike ?: return
+        val newName = device.name.orEmpty().ifBlank { target.bleName }
+        val newAddr = device.address.orEmpty().ifBlank { target.bleAddress }
+        if (newName != target.bleName || newAddr != target.bleAddress) {
+            val updated = target.copy(bleName = newName, bleAddress = newAddr)
+            activeBike = updated
+            store.saveBike(updated)
+            _activeBikeLabel.value = "${updated.nickname} (${updated.bleName.ifBlank { updated.model }})"
+        }
     }
 
     fun tryAttachAlreadyConnected(): Boolean {
         if (gatt != null && telemetryChar != null) {
             _isLinked.value = true
-            val label = _connectedDeviceName.value.ifBlank { "PULSAR" }
+            val label = _connectedDeviceName.value.ifBlank { activeBike?.bleName.orEmpty().ifBlank { "PULSAR" } }
             _status.value = "CONNECTED TO $label"
             return true
         }
@@ -306,7 +364,7 @@ class BikeBleService : Service() {
             emptyList()
         }
 
-        val bike = alreadyConnected.firstOrNull { matchesPulsar(it) } ?: return false
+        val bike = alreadyConnected.firstOrNull { matchesActiveBike(it) } ?: return false
         stopScan()
         val label = bike.name.orEmpty().ifBlank { bike.address }
         _connectedDeviceName.value = label
@@ -376,6 +434,7 @@ class BikeBleService : Service() {
 
     fun startScanAndConnect() {
         if (isScanning) return
+        reloadActiveBike()
         if (tryAttachAlreadyConnected()) return
 
         val adapter = getSystemService(BluetoothManager::class.java)?.adapter ?: run {
@@ -397,7 +456,7 @@ class BikeBleService : Service() {
         _isLinked.value = false
         activeScanner = scanner
         isScanning = true
-        _status.value = "SCANNING FOR PULSAR..."
+        _status.value = "SCANNING FOR ${activeBike?.nickname?.uppercase() ?: "PULSAR"}..."
 
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -406,7 +465,7 @@ class BikeBleService : Service() {
                     it.uuid == OtcBleProtocol.SERVICE_UUID
                 } == true
 
-                if (hasOtcUuid || matchesPulsar(result.device)) {
+                if (matchesActiveBike(result.device) || (activeBike?.bleAddress.isNullOrBlank() && hasOtcUuid)) {
                     stopScan()
                     val label = name.ifBlank { result.device.address }
                     _connectedDeviceName.value = label
@@ -483,6 +542,8 @@ class BikeBleService : Service() {
             telemetryChar = svc.getCharacteristic(OtcBleProtocol.TELEMETRY_UUID)
             missedCallChar = svc.getCharacteristic(OtcBleProtocol.MISSED_CALL_UUID)
             alertsChar = svc.getCharacteristic(OtcBleProtocol.ALERTS_UUID)
+
+            g.device?.let { rememberConnectedDeviceOnActiveBike(it) }
 
             val label = g.device?.name.orEmpty().ifBlank { _connectedDeviceName.value.ifBlank { "PULSAR" } }
             _connectedDeviceName.value = label
