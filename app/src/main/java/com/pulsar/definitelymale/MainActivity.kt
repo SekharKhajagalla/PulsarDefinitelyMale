@@ -210,6 +210,7 @@ private fun PulsarCockpitApp(
     val callState by (service?.callStateText ?: remember { MutableStateFlow("Idle") }).collectAsState()
     val navStatus by (service?.navStatus ?: remember { MutableStateFlow("Google Maps idle") }).collectAsState()
     val lastAlert by (service?.lastAlert ?: remember { MutableStateFlow("Waiting for SMS / WhatsApp...") }).collectAsState()
+    val lastButtonHex by (service?.lastButtonHex ?: remember { MutableStateFlow("Connect bike & press Mode...") }).collectAsState()
 
     val statusColor by animateColorAsState(
         targetValue = when {
@@ -347,6 +348,7 @@ private fun PulsarCockpitApp(
                     store = store,
                     isLinked = isLinked,
                     deviceName = deviceName,
+                    lastButtonHex = lastButtonHex,
                     onRequestPermissions = { permLauncher.launch(requiredPermissions) },
                     onOpenNotifSettings = {
                         context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
@@ -960,6 +962,7 @@ private fun SetupTab(
     store: LocalGarageStore,
     isLinked: Boolean,
     deviceName: String,
+    lastButtonHex: String,
     onRequestPermissions: () -> Unit,
     onOpenNotifSettings: () -> Unit
 ) {
@@ -969,6 +972,29 @@ private fun SetupTab(
     } else true
     val phoneGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
     val contactsGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+
+    // Live Handlebar Button (0a10) Readout Card
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+        border = BorderStroke(1.dp, AccentAmber.copy(alpha = 0.55f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("HANDLEBAR BUTTON (0a10) HEX", color = AccentAmber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Text(
+                text = lastButtonHex,
+                color = Color.White,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            Text(
+                "While connected, press your Mode (M) button short & long and note the hex code shown here.",
+                color = TextMuted,
+                fontSize = 11.sp
+            )
+        }
+    }
 
     Card(
         shape = RoundedCornerShape(20.dp),
