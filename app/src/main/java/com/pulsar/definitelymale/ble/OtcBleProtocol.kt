@@ -127,39 +127,32 @@ object OtcBleProtocol {
 
         val b = ByteArray(TBT_PACKET_SIZE)
 
-        // Byte 0: type(bit0) | step-unit(bit4, 1=metres) | PM(bit7)
         var b0 = type and 0x01
         b0 = b0 or ((step[0].toInt() and 0x01) shl 4)
         b0 = b0 or ((if (isAm) 0 else 1) shl 7)
         b[0] = b0.toByte()
 
-        // Byte 1: maneuver opcode (+32 enables blinking < 100m on monochrome LCD)
         var icon = maneuverIcon
         if (!isTft && type != 0 && stepMeters in 0..99 && icon > 0 && icon < 98) {
             icon += 32
         }
         b[1] = (icon and 0xFF).toByte()
 
-        // Bytes 2-5: step distance (fLow, fHigh, iLow, iHigh)
         b[2] = step[4]
         b[3] = step[3]
         b[4] = step[2]
         b[5] = step[1]
 
-        // Byte 6: ETA minute
         b[6] = (etaMinute.coerceIn(0, 59) and 0xFF).toByte()
 
-        // Byte 7: ETA hour | (roundabout exit << 4)
         val validHour = if (type == 0) etaHour.coerceIn(0, 12) else if (etaHour in 1..12) etaHour else 12
         b[7] = ((validHour and 0x0F) or ((roundaboutExit.coerceIn(0, 15) and 0x0F) shl 4)).toByte()
 
-        // Bytes 8-11: total distance (fLow, fHigh, iLow, iHigh)
         b[8] = total[4]
         b[9] = total[3]
         b[10] = total[2]
         b[11] = total[1]
 
-        // Byte 12: total-unit(bit0) | gpsActive(bits2-3)
         val gpsActive = if (type == 0) 0 else 1
         b[12] = ((total[0].toInt() and 0x01) or (gpsActive shl 2)).toByte()
 
@@ -211,8 +204,6 @@ object OtcBleProtocol {
 
     /**
      * 0210 - General Status Packet V2 (89 bytes)
-     * Verified on PULSAR9779:
-     *   batBars = 0 -> 1 point, 1 -> 2 points, 2 -> 4 points (full), 3 -> empty
      */
     fun buildGeneralPacketV2(
         batteryPercent: Int,
@@ -238,9 +229,9 @@ object OtcBleProtocol {
         b[0] = ((volumeLevel.coerceIn(0, 15) and 0x0F) or headsetBit or 0xC0).toByte()
 
         val batBars = when {
-            batteryPercent >= 67 -> 2 // 4 points (Full)
-            batteryPercent >= 34 -> 1 // 2 points (Medium)
-            else -> 0                 // 1 point (Low)
+            batteryPercent >= 67 -> 2
+            batteryPercent >= 34 -> 1
+            else -> 0
         }
         val dndBit = if (isDndEnabled) 0x80 else 0
         b[1] = (dndBit or ((batBars and 0x03) shl 4) or (callState.value and 0x0F)).toByte()
@@ -290,6 +281,7 @@ object OtcBleProtocol {
 
     /**
      * 0210 - Legacy General Status Packet (55 bytes)
+     * Uses 3-bit battery field (bits 3..5) supporting 0, 1, 2, 3, 4 bars.
      */
     fun buildGeneralPacketLegacy(
         batteryPercent: Int,
@@ -308,10 +300,10 @@ object OtcBleProtocol {
         b[0] = ((volumeLevel.coerceIn(0, 15) and 0x0F) or 0xC0).toByte()
 
         val batBars = when {
-            batteryPercent >= 80 -> 4
-            batteryPercent >= 60 -> 3
+            batteryPercent >= 90 -> 4
+            batteryPercent >= 65 -> 3
             batteryPercent >= 40 -> 2
-            batteryPercent >= 20 -> 1
+            batteryPercent >= 15 -> 1
             else -> 0
         }
         b[1] = (((batBars and 0x07) shl 3) or (callState.value and 0x0F)).toByte()
@@ -469,7 +461,8 @@ object OtcBleProtocol {
             else -> CallState.NO_CALL
         }
         val batPercent = (batteryBars.coerceIn(0, 4) * 25)
-        return buildGeneralPacketV2(
+        // Uses 55B Legacy packet (3-bit battery field) to test exact 0, 1, 2, 3, 4 bar steps
+        return buildGeneralPacketLegacy(
             batteryPercent = batPercent,
             signalBars = signalBars,
             callState = state,
@@ -478,7 +471,6 @@ object OtcBleProtocol {
     }
 
     fun buildAlertFrame(type: String, title: String, text: String): ByteArray {
-        // Send AlertType.SMS (1) for both SMS and WhatsApp so monochrome LCD lights the envelope icon
         return buildAlertPacket(
             senderName = title.ifBlank { text },
             alertType = AlertType.SMS
