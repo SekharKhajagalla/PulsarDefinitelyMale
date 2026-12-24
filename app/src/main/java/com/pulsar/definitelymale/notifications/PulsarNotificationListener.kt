@@ -10,17 +10,33 @@ class PulsarNotificationListener : NotificationListenerService() {
 
     private var lastMapKey = ""
     private var lastAlertKey = ""
+    private var lastCallerName = ""
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         sbn ?: return
         val pkg = sbn.packageName.orEmpty()
-        val extras = sbn.notification?.extras ?: return
+        val notification = sbn.notification ?: return
+        val extras = notification.extras ?: return
         val service = BikeBleService.instance ?: return
 
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty().trim()
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty().trim()
 
+        val isCallNotification = notification.category == Notification.CATEGORY_CALL ||
+            pkg.contains("dialer", ignoreCase = true) ||
+            pkg.contains("incallui", ignoreCase = true)
+
         when {
+            isCallNotification -> {
+                if (title.isNotBlank() &&
+                    !title.equals("Incoming call", ignoreCase = true) &&
+                    !title.equals("Ongoing call", ignoreCase = true) &&
+                    title != lastCallerName
+                ) {
+                    lastCallerName = title
+                    service.updateCallerNameFromNotification(title)
+                }
+            }
             pkg == "com.google.android.apps.maps" -> {
                 handleGoogleMaps(service, title, text)
             }
@@ -44,9 +60,15 @@ class PulsarNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
-        if (sbn?.packageName == "com.google.android.apps.maps") {
+        val pkg = sbn?.packageName.orEmpty()
+        if (pkg == "com.google.android.apps.maps") {
             lastMapKey = ""
             BikeBleService.instance?.stopNavigation()
+        } else if (sbn?.notification?.category == Notification.CATEGORY_CALL ||
+            pkg.contains("dialer", ignoreCase = true) ||
+            pkg.contains("incallui", ignoreCase = true)
+        ) {
+            lastCallerName = ""
         }
     }
 
@@ -107,7 +129,7 @@ class PulsarNotificationListener : NotificationListenerService() {
             "left" in lower -> 3
             "right" in lower -> 8
             "arrive" in lower || "destination" in lower -> 10
-            else -> 1 // Straight
+            else -> 1
         }
     }
 }
