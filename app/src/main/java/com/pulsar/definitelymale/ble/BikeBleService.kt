@@ -7,7 +7,12 @@ import android.bluetooth.le.*
 import android.content.Intent
 import android.os.BatteryManager
 import android.os.Binder
+import android.os.Build
 import android.os.IBinder
+import android.telephony.PhoneStateListener
+import android.telephony.SignalStrength
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,6 +33,13 @@ class BikeBleService : Service() {
     private var scanJob: Job? = null
     private var heartbeatJob: Job? = null
     private var isScanning = false
+
+    // Live SIM signal tracking
+    private var telephonyManager: TelephonyManager? = null
+    private var telephonyCallback: TelephonyCallback? = null
+    @Suppress("DEPRECATION")
+    private var legacyPhoneStateListener: PhoneStateListener? = null
+    private var liveSignalBars = 4
 
     // 0 = IDLE, 1 = RINGING (blink only), 2 = LIFTED (duration timer)
     private var callMode = 0
@@ -78,6 +90,7 @@ class BikeBleService : Service() {
     override fun onCreate() {
         super.onCreate()
         startForeground(101, buildNotification("Ready to connect to PULSAR9779"))
+        registerSignalListener()
         tryAttachAlreadyConnected()
     }
 
@@ -94,15 +107,60 @@ class BikeBleService : Service() {
             .build()
     }
 
+    private fun registerSignalListener() {
+        val tm = getSystemService(TelephonyManager::class.java) ?: return
+        telephonyManager = tm
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val cb = object : TelephonyCallback(), TelephonyCallback.SignalStrengthsListener {
+                    override fun onSignalStrengthsChanged(signalStrength: SignalStrength) {
+                        liveSignalBars = signalStrength.level.coerceIn(0, 4)
+                    }
+                }
+                telephonyCallback = cb
+                tm.registerTelephonyCallback(mainExecutor, cb)
+            } else {
+                @Suppress("DEPRECATION")
+                val listener = object : PhoneStateListener() {
+                    override fun onSignalStrengthsChanged(signalStrength: SignalStrength?) {
+                        signalStrength?.let {
+                            liveSignalBars = it.level.coerceIn(0, 4)
+                        }
+                    }
+                }
+                legacyPhoneStateListener = listener
+                @Suppress("DEPRECATION")
+                tm.listen(listener, PhoneStateListener.LISTEN_SIGNAL_STRENGTHS)
+            }
+        } catch (_: SecurityException) {
+            // Permission not granted yet; keep default bar level
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterSignalListener() {
+        val tm = telephonyManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                telephonyCallback?.let { tm.unregisterTelephonyCallback(it) }
+                telephonyCallback = null
+            } else {
+                @Suppress("DEPRECATION")
+                legacyPhoneStateListener?.let { tm.listen(it, PhoneStateListener.LISTEN_NONE) }
+                legacyPhoneStateListener = null
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun getPhoneBatteryBars(): Int {
         val bm = getSystemService(BatteryManager::class.java) ?: return 3
         val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100)
         return when {
-            pct >= 80 -> 4
-            pct >= 55 -> 3
-            pct >= 30 -> 2
-            pct >= 10 -> 1
-            else -> 0
+            pct <= 25 -> 1 // 0-25%  -> 1 point
+            pct <= 50 -> 2 // 26-50% -> 2 points
+            pct <= 75 -> 3 // 51-75% -> 3 points
+            else -> 4      // 76-100% -> 4 points (full)
         }
     }
 
@@ -157,7 +215,7 @@ class BikeBleService : Service() {
         val g = gatt ?: return
         val ch = telemetryChar ?: return
         val bat = if (_useManualLevels.value) _testBatteryBars.value else getPhoneBatteryBars()
-        val sig = if (_useManualLevels.value) _testSignalBars.value else 4
+        val sig = if (_useManualLevels.value) _testSignalBars.value else liveSignalBars
         val frame = OtcBleProtocol.buildTelemetryFrame(
             batteryBars = bat,
             signalBars = sig,
@@ -237,7 +295,7 @@ class BikeBleService : Service() {
         _useManualLevels.value = false
         _heartbeatPaused.value = false
         sendTelemetryNow()
-        _probeStatus.value = "Switched back to Auto Phone Battery"
+        _probeStatus.value = "Auto mode: Bat=${getPhoneBatteryBars()} bars, Tower=$liveSignalBars bars"
     }
 
     // --- Byte Calibrator Controls ---
@@ -443,6 +501,7 @@ class BikeBleService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterSignalListener()
         stopHeartbeat()
         stopScan()
         scope.cancel()
