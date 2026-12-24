@@ -102,6 +102,10 @@ class MainActivity : ComponentActivity() {
             bleService?.sendAlert(type, title, text)
         }
 
+        BikeNotificationListener.onCallEnded = {
+            bleService?.clearCallState()
+        }
+
         BikeNotificationListener.onNavUpdate = { title, text ->
             val cal = Calendar.getInstance()
             val hour = cal.get(Calendar.HOUR).let { if (it == 0) 12 else it }
@@ -507,7 +511,8 @@ private fun AlertsTab(
                 }
             }
         }
-        Card(
+
+Card(
             colors = CardDefaults.cardColors(containerColor = CardDark),
             shape = RoundedCornerShape(22.dp),
             modifier = Modifier.fillMaxWidth()
@@ -547,7 +552,6 @@ private fun AlertsTab(
             }
         }
 
-        // Byte Calibrator Card to find exact Battery / Signal / Call byte offsets
         Card(
             colors = CardDefaults.cardColors(containerColor = CardDark),
             shape = RoundedCornerShape(22.dp),
