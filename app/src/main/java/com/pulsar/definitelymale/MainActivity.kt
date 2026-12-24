@@ -57,9 +57,15 @@ class MainActivity : ComponentActivity() {
     private val bleStatus = MutableStateFlow("DISCONNECTED")
     private val bleLinked = MutableStateFlow(false)
     private val lastAlert = MutableStateFlow("No alerts sent yet")
+    private val heartbeatPaused = MutableStateFlow(false)
+    private val testBatteryBars = MutableStateFlow(3)
+    private val testSignalBars = MutableStateFlow(4)
+    private val useManualLevels = MutableStateFlow(false)
+    private val callerOffset = MutableStateFlow(5)
+    private val probeTarget = MutableStateFlow("0410")
     private val probeIndex = MutableStateFlow(0)
     private val probeValue = MutableStateFlow(3)
-    private val probeStatus = MutableStateFlow("Ready to test byte 0 = 3")
+    private val probeStatus = MutableStateFlow("Ready to test 0410 byte[0] = 3")
     private val speedKmh = MutableStateFlow(0)
     private val peakSpeedKmh = MutableStateFlow(0)
 
@@ -126,28 +132,28 @@ class MainActivity : ComponentActivity() {
         requestAppPermissions()
 
         setContent {
-            LaunchedEffect(bleService) {
-                bleService?.let { svc -> svc.status.collect { bleStatus.value = it } }
-            }
-            LaunchedEffect(bleService) {
-                bleService?.let { svc -> svc.isLinked.collect { bleLinked.value = it } }
-            }
-            LaunchedEffect(bleService) {
-                bleService?.let { svc -> svc.lastAlert.collect { lastAlert.value = it } }
-            }
-            LaunchedEffect(bleService) {
-                bleService?.let { svc -> svc.probeIndex.collect { probeIndex.value = it } }
-            }
-            LaunchedEffect(bleService) {
-                bleService?.let { svc -> svc.probeValue.collect { probeValue.value = it } }
-            }
-            LaunchedEffect(bleService) {
-                bleService?.let { svc -> svc.probeStatus.collect { probeStatus.value = it } }
-            }
+            LaunchedEffect(bleService) { bleService?.status?.collect { bleStatus.value = it } }
+            LaunchedEffect(bleService) { bleService?.isLinked?.collect { bleLinked.value = it } }
+            LaunchedEffect(bleService) { bleService?.lastAlert?.collect { lastAlert.value = it } }
+            LaunchedEffect(bleService) { bleService?.heartbeatPaused?.collect { heartbeatPaused.value = it } }
+            LaunchedEffect(bleService) { bleService?.testBatteryBars?.collect { testBatteryBars.value = it } }
+            LaunchedEffect(bleService) { bleService?.testSignalBars?.collect { testSignalBars.value = it } }
+            LaunchedEffect(bleService) { bleService?.useManualLevels?.collect { useManualLevels.value = it } }
+            LaunchedEffect(bleService) { bleService?.callerOffset?.collect { callerOffset.value = it } }
+            LaunchedEffect(bleService) { bleService?.probeTarget?.collect { probeTarget.value = it } }
+            LaunchedEffect(bleService) { bleService?.probeIndex?.collect { probeIndex.value = it } }
+            LaunchedEffect(bleService) { bleService?.probeValue?.collect { probeValue.value = it } }
+            LaunchedEffect(bleService) { bleService?.probeStatus?.collect { probeStatus.value = it } }
 
             val status by bleStatus.collectAsState()
             val linked by bleLinked.collectAsState()
             val alertText by lastAlert.collectAsState()
+            val hbPaused by heartbeatPaused.collectAsState()
+            val batBars by testBatteryBars.collectAsState()
+            val sigBars by testSignalBars.collectAsState()
+            val manual by useManualLevels.collectAsState()
+            val cOff by callerOffset.collectAsState()
+            val pTarget by probeTarget.collectAsState()
             val pIdx by probeIndex.collectAsState()
             val pVal by probeValue.collectAsState()
             val pStat by probeStatus.collectAsState()
@@ -160,13 +166,28 @@ class MainActivity : ComponentActivity() {
                 speed = speed,
                 peakSpeed = peak,
                 lastAlert = alertText,
+                heartbeatPaused = hbPaused,
+                batBars = batBars,
+                sigBars = sigBars,
+                useManual = manual,
+                callerOffset = cOff,
+                probeTarget = pTarget,
                 probeIndex = pIdx,
                 probeValue = pVal,
                 probeStatus = pStat,
                 onResetPeak = { peakSpeedKmh.value = 0 },
                 onScanClick = { bleService?.startScanAndConnect() },
-                onTestAlert = { bleService?.sendAlert("CALL", "Test Rider", "Incoming call") },
+                onIncomingCall = { bleService?.triggerIncomingCallTest("Test Rider") },
+                onLiftCall = { bleService?.triggerLiftCallTest() },
                 onClearCall = { bleService?.clearCallState() },
+                onStepCallerOffset = { d -> bleService?.stepCallerOffset(d) },
+                onTestSms = { bleService?.sendAlert("SMS", "Mom", "Reach safely") },
+                onTestWhatsApp = { bleService?.sendAlert("WHATSAPP", "Brother", "On the way") },
+                onStepBattery = { d -> bleService?.stepTestBattery(d) },
+                onStepSignal = { d -> bleService?.stepTestSignal(d) },
+                onResetAutoLevels = { bleService?.resetToAutoLevels() },
+                onToggleHeartbeat = { bleService?.toggleHeartbeatPause() },
+                onToggleTarget = { bleService?.toggleProbeTarget() },
                 onStepIndex = { d -> bleService?.stepProbeIndex(d) },
                 onStepValue = { d -> bleService?.stepProbeValue(d) },
                 onSendProbe = { bleService?.fireProbePacket() }
@@ -224,13 +245,28 @@ private fun PulsarCockpitApp(
     speed: Int,
     peakSpeed: Int,
     lastAlert: String,
+    heartbeatPaused: Boolean,
+    batBars: Int,
+    sigBars: Int,
+    useManual: Boolean,
+    callerOffset: Int,
+    probeTarget: String,
     probeIndex: Int,
     probeValue: Int,
     probeStatus: String,
     onResetPeak: () -> Unit,
     onScanClick: () -> Unit,
-    onTestAlert: () -> Unit,
+    onIncomingCall: () -> Unit,
+    onLiftCall: () -> Unit,
     onClearCall: () -> Unit,
+    onStepCallerOffset: (Int) -> Unit,
+    onTestSms: () -> Unit,
+    onTestWhatsApp: () -> Unit,
+    onStepBattery: (Int) -> Unit,
+    onStepSignal: (Int) -> Unit,
+    onResetAutoLevels: () -> Unit,
+    onToggleHeartbeat: () -> Unit,
+    onToggleTarget: () -> Unit,
     onStepIndex: (Int) -> Unit,
     onStepValue: (Int) -> Unit,
     onSendProbe: () -> Unit
@@ -308,11 +344,26 @@ private fun PulsarCockpitApp(
                 1 -> AlertsTab(
                     notifEnabled = notifEnabled,
                     lastAlert = lastAlert,
+                    heartbeatPaused = heartbeatPaused,
+                    batBars = batBars,
+                    sigBars = sigBars,
+                    useManual = useManual,
+                    callerOffset = callerOffset,
+                    probeTarget = probeTarget,
                     probeIndex = probeIndex,
                     probeValue = probeValue,
                     probeStatus = probeStatus,
-                    onTestAlert = onTestAlert,
+                    onIncomingCall = onIncomingCall,
+                    onLiftCall = onLiftCall,
                     onClearCall = onClearCall,
+                    onStepCallerOffset = onStepCallerOffset,
+                    onTestSms = onTestSms,
+                    onTestWhatsApp = onTestWhatsApp,
+                    onStepBattery = onStepBattery,
+                    onStepSignal = onStepSignal,
+                    onResetAutoLevels = onResetAutoLevels,
+                    onToggleHeartbeat = onToggleHeartbeat,
+                    onToggleTarget = onToggleTarget,
                     onStepIndex = onStepIndex,
                     onStepValue = onStepValue,
                     onSendProbe = onSendProbe
@@ -322,7 +373,6 @@ private fun PulsarCockpitApp(
                 2 -> BleTab(status, isLinked, onScanClick)
             }
         }
-
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -398,12 +448,7 @@ private fun CockpitTab(
                 )
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = "$speed",
-                    color = TextPrimary,
-                    fontSize = 68.sp,
-                    fontWeight = FontWeight.Black
-                )
+                Text(text = "$speed", color = TextPrimary, fontSize = 68.sp, fontWeight = FontWeight.Black)
                 Text(
                     text = "KM/H • GPS",
                     color = TextMuted,
@@ -419,9 +464,7 @@ private fun CockpitTab(
                 title = "PEAK SPEED",
                 value = "$peakSpeed km/h",
                 subtitle = "Tap to reset",
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable { onResetPeak() }
+                modifier = Modifier.weight(1f).clickable { onResetPeak() }
             )
             StatCard(
                 title = "CLUSTER",
@@ -455,11 +498,26 @@ private fun CockpitTab(
 private fun AlertsTab(
     notifEnabled: Boolean,
     lastAlert: String,
+    heartbeatPaused: Boolean,
+    batBars: Int,
+    sigBars: Int,
+    useManual: Boolean,
+    callerOffset: Int,
+    probeTarget: String,
     probeIndex: Int,
     probeValue: Int,
     probeStatus: String,
-    onTestAlert: () -> Unit,
+    onIncomingCall: () -> Unit,
+    onLiftCall: () -> Unit,
     onClearCall: () -> Unit,
+    onStepCallerOffset: (Int) -> Unit,
+    onTestSms: () -> Unit,
+    onTestWhatsApp: () -> Unit,
+    onStepBattery: (Int) -> Unit,
+    onStepSignal: (Int) -> Unit,
+    onResetAutoLevels: () -> Unit,
+    onToggleHeartbeat: () -> Unit,
+    onToggleTarget: () -> Unit,
     onStepIndex: (Int) -> Unit,
     onStepValue: (Int) -> Unit,
     onSendProbe: () -> Unit,
@@ -469,121 +527,204 @@ private fun AlertsTab(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Spacer(Modifier.height(4.dp))
+
+        // 1. Call Controls
         Card(
             colors = CardDefaults.cardColors(containerColor = CardDark),
             shape = RoundedCornerShape(22.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(20.dp)) {
+            Column(modifier = Modifier.padding(18.dp)) {
                 Text(
-                    text = "NOTIFICATION ACCESS",
-                    color = TextPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.5.sp
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = if (notifEnabled) {
-                        "ON — Incoming Calls, SMS, and WhatsApp alerts will be forwarded to PULSAR9779."
-                    } else {
-                        "OFF — Enable Notification Access so the app can read Calls, SMS, and WhatsApp."
-                    },
-                    color = if (notifEnabled) AccentGreen else TextMuted,
-                    fontSize = 13.sp
-                )
-                Spacer(Modifier.height(14.dp))
-                Button(
-                    onClick = onOpenSettings,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (notifEnabled) Color(0xFF232B3A) else AccentRed
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = if (notifEnabled) "OPEN NOTIFICATION SETTINGS" else "ENABLE NOTIFICATION ACCESS",
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-        }
-
-Card(
-            colors = CardDefaults.cardColors(containerColor = CardDark),
-            shape = RoundedCornerShape(22.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(20.dp)) {
-                Text(
-                    text = "LAST ALERT SENT TO BIKE",
-                    color = TextMuted,
-                    fontSize = 11.sp,
+                    text = "1. CALL & CALLER NAME TEST",
+                    color = AccentRed,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.4.sp
                 )
-                Spacer(Modifier.height(8.dp))
-                Text(text = lastAlert, color = TextPrimary, fontSize = 14.sp)
-                Spacer(Modifier.height(16.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
+                Spacer(Modifier.height(6.dp))
+                Text(text = lastAlert, color = TextPrimary, fontSize = 13.sp)
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = onTestAlert,
+                        onClick = onIncomingCall,
                         colors = ButtonDefaults.buttonColors(containerColor = AccentRed),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.weight(1f)
-                    ) {
-                        Text(text = "TEST CALL", fontWeight = FontWeight.Bold)
-                    }
+                    ) { Text("INCOMING", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                    Button(
+                        onClick = onLiftCall,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentGreen),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("LIFT CALL", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
                     Button(
                         onClick = onClearCall,
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A)),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.weight(1f)
-                    ) {
-                        Text(text = "CLEAR CALL", fontWeight = FontWeight.Bold)
+                    ) { Text("CLEAR", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Caller Name Offset: byte[$callerOffset]", color = TextMuted, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { onStepCallerOffset(-1) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))
+                        ) { Text("-") }
+                        Button(
+                            onClick = { onStepCallerOffset(1) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))
+                        ) { Text("+") }
                     }
                 }
             }
         }
 
+        // 2. Messages & Notifications
         Card(
             colors = CardDefaults.cardColors(containerColor = CardDark),
             shape = RoundedCornerShape(22.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(20.dp)) {
+            Column(modifier = Modifier.padding(18.dp)) {
                 Text(
-                    text = "CLUSTER BYTE CALIBRATOR (0210)",
+                    text = "2. MESSAGES & NOTIFICATIONS",
+                    color = AccentRed,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.4.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = if (notifEnabled) "Notification Access: ON" else "Notification Access: OFF",
+                    color = if (notifEnabled) AccentGreen else TextMuted,
+                    fontSize = 12.sp
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onTestSms,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentRed),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("TEST SMS", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                    Button(
+                        onClick = onTestWhatsApp,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("TEST WA", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                    Button(
+                        onClick = onOpenSettings,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("ACCESS", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                }
+            }
+        }
+
+        // 3. Battery & Tower Levels
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardDark),
+            shape = RoundedCornerShape(22.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Text(
+                    text = "3. BATTERY & TOWER (${if (useManual) "MANUAL" else "AUTO"})",
                     color = AccentRed,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.4.sp
                 )
                 Spacer(Modifier.height(8.dp))
-                Text(text = probeStatus, color = TextPrimary, fontSize = 13.sp)
-                Spacer(Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Byte Index: $probeIndex", color = TextMuted, fontSize = 13.sp)
+                    Text("Battery Bars: $batBars / 4", color = TextMuted, fontSize = 13.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = { onStepIndex(-1) },
+                            onClick = { onStepBattery(-1) },
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))
                         ) { Text("-") }
                         Button(
-                            onClick = { onStepIndex(1) },
+                            onClick = { onStepBattery(1) },
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))
                         ) { Text("+") }
                     }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Tower Bars: $sigBars / 4", color = TextMuted, fontSize = 13.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { onStepSignal(-1) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))
+                        ) { Text("-") }
+                        Button(
+                            onClick = { onStepSignal(1) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))
+                        ) { Text("+") }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = onResetAutoLevels,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("RESET TO AUTO PHONE BATTERY", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+            }
+        }
+        
+// 4. Raw Byte Calibrator (0410 / 0210)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardDark),
+            shape = RoundedCornerShape(22.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Text(
+                    text = "4. BYTE CALIBRATOR ($probeTarget)",
+                    color = AccentRed,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.4.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(text = probeStatus, color = TextPrimary, fontSize = 12.sp)
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onToggleHeartbeat,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (heartbeatPaused) AccentGreen else Color(0xFF232B3A)
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) { Text(if (heartbeatPaused) "RESUME HB" else "PAUSE HB", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                    Button(
+                        onClick = onToggleTarget,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("MODE: $probeTarget", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(
@@ -591,27 +732,31 @@ Card(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Value (0–4): $probeValue", color = TextMuted, fontSize = 13.sp)
+                    Text("Byte Index: $probeIndex", color = TextMuted, fontSize = 12.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { onStepValue(-1) },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))
-                        ) { Text("-") }
-                        Button(
-                            onClick = { onStepValue(1) },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))
-                        ) { Text("+") }
+                        Button(onClick = { onStepIndex(-1) }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))) { Text("-") }
+                        Button(onClick = { onStepIndex(1) }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))) { Text("+") }
                     }
                 }
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Value (0–4): $probeValue", color = TextMuted, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { onStepValue(-1) }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))) { Text("-") }
+                        Button(onClick = { onStepValue(1) }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))) { Text("+") }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
                 Button(
                     onClick = onSendProbe,
                     colors = ButtonDefaults.buttonColors(containerColor = AccentRed),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("SEND TEST BYTE", fontWeight = FontWeight.Bold)
-                }
+                ) { Text("SEND TEST BYTE ($probeTarget)", fontWeight = FontWeight.Bold) }
             }
         }
         Spacer(Modifier.height(12.dp))
@@ -620,10 +765,7 @@ Card(
 
 @Composable
 private fun BleTab(status: String, isLinked: Boolean, onScanClick: () -> Unit) {
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center
-    ) {
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center) {
         Card(
             colors = CardDefaults.cardColors(containerColor = CardDark),
             shape = RoundedCornerShape(24.dp),
@@ -649,9 +791,7 @@ private fun BleTab(status: String, isLinked: Boolean, onScanClick: () -> Unit) {
                     onClick = onScanClick,
                     colors = ButtonDefaults.buttonColors(containerColor = AccentRed),
                     shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
+                    modifier = Modifier.fillMaxWidth().height(52.dp)
                 ) {
                     Text(
                         text = "SCAN & PAIR BIKE CLUSTER",
@@ -666,25 +806,14 @@ private fun BleTab(status: String, isLinked: Boolean, onScanClick: () -> Unit) {
 }
 
 @Composable
-private fun StatCard(
-    title: String,
-    value: String,
-    subtitle: String,
-    modifier: Modifier = Modifier
-) {
+private fun StatCard(title: String, value: String, subtitle: String, modifier: Modifier = Modifier) {
     Card(
         colors = CardDefaults.cardColors(containerColor = CardDark),
         shape = RoundedCornerShape(20.dp),
         modifier = modifier
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = title,
-                color = TextMuted,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.3.sp
-            )
+            Text(text = title, color = TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.3.sp)
             Spacer(Modifier.height(6.dp))
             Text(text = value, color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Black)
             Text(text = subtitle, color = TextMuted, fontSize = 11.sp)
