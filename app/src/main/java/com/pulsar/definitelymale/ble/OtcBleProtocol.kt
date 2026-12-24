@@ -42,8 +42,12 @@ object OtcBleProtocol {
     }
 
     /**
-     * 0210 - General Telemetry Heartbeat (89 bytes V2 layout)
-     * Carries phone battery %, signal bars (0-4), call state, and caller ID.
+     * 0210 - General Telemetry Heartbeat (89 bytes)
+     * Mapped from live PULSAR9779 tests:
+     *  byte[1] = active call / duration state (0 = idle, 3 = active call + timer)
+     *  byte[2] = signal tower bars (0..4)
+     *  byte[3] = battery bars (0..4)
+     *  byte[4] = incoming call icon blink (0 = off, 3 = blink)
      */
     fun buildTelemetryFrame(
         batteryPct: Int,
@@ -52,14 +56,23 @@ object OtcBleProtocol {
         callerName: String
     ): ByteArray {
         val frame = ByteArray(89)
-        frame[0] = 0x01.toByte() // Protocol active / connected flag
-        frame[1] = batteryPct.coerceIn(0, 100).toByte()
+        val batteryBars = when {
+            batteryPct >= 80 -> 4
+            batteryPct >= 55 -> 3
+            batteryPct >= 30 -> 2
+            batteryPct >= 10 -> 1
+            else -> 0
+        }
+
+        frame[0] = 0x01.toByte()
+        frame[1] = if (isCallActive) 0x03.toByte() else 0x00.toByte()
         frame[2] = signalBars.coerceIn(0, 4).toByte()
-        frame[3] = if (isCallActive) 0x01.toByte() else 0x00.toByte()
+        frame[3] = batteryBars.coerceIn(0, 4).toByte()
+        frame[4] = if (isCallActive) 0x03.toByte() else 0x00.toByte()
 
         if (isCallActive && callerName.isNotBlank()) {
             val callerBytes = asciiBytes(callerName, 32)
-            System.arraycopy(callerBytes, 0, frame, 4, callerBytes.size)
+            System.arraycopy(callerBytes, 0, frame, 5, callerBytes.size)
         }
         return frame
     }
