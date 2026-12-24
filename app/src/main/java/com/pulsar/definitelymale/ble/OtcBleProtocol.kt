@@ -305,6 +305,7 @@ object OtcBleProtocol {
         val b = ByteArray(GENERAL_LEGACY_SIZE)
 
         b[0] = ((volumeLevel.coerceIn(0, 15) and 0x0F) or 0xC0).toByte()
+
         val batBars = when {
             batteryPercent >= 80 -> 4
             batteryPercent >= 60 -> 3
@@ -424,6 +425,66 @@ object OtcBleProtocol {
             dialTxn = b[17].toInt() and 0xFF,
             pagePlaylist = b4 and 0x3F,
             newPlaylistReq = (b4 ushr 6) and 0x03
+        )
+    }
+
+    // =========================================================================
+    // Compatibility Wrappers (for existing MainActivity.kt & BikeBleService.kt)
+    // =========================================================================
+
+    fun buildTbtFrame(
+        maneuverOpcode: Int,
+        nextTurnMeters: Int,
+        totalMeters: Int,
+        etaHour: Int,
+        etaMin: Int,
+        isPm: Boolean,
+        streetName: String,
+        roundaboutExit: Int = 1
+    ): ByteArray {
+        return buildTbtFrame(
+            type = 1,
+            maneuverIcon = maneuverOpcode,
+            isAm = !isPm,
+            stepMeters = nextTurnMeters,
+            totalMeters = totalMeters,
+            etaHour = etaHour,
+            etaMinute = etaMin,
+            roundaboutExit = roundaboutExit,
+            streetText = streetName
+        )
+    }
+
+    fun buildTelemetryFrame(
+        batteryBars: Int,
+        signalBars: Int,
+        callMode: Int, // 0 = IDLE, 1 = RINGING, 2 = LIFTED/ACTIVE
+        callerName: String,
+        callerOffset: Int = 5
+    ): ByteArray {
+        val state = when (callMode) {
+            1 -> CallState.INCOMING_CALL
+            2 -> CallState.ACTIVE_CALL
+            else -> CallState.NO_CALL
+        }
+        val batPercent = (batteryBars.coerceIn(0, 4) * 25)
+        return buildGeneralPacketV2(
+            batteryPercent = batPercent,
+            signalBars = signalBars,
+            callState = state,
+            callerName = callerName.ifBlank { null }
+        )
+    }
+
+    fun buildAlertFrame(type: String, title: String, text: String): ByteArray {
+        val alertType = if (type.equals("SMS", ignoreCase = true)) {
+            AlertType.SMS
+        } else {
+            AlertType.WHATSAPP
+        }
+        return buildAlertPacket(
+            senderName = title.ifBlank { text },
+            alertType = alertType
         )
     }
 }
