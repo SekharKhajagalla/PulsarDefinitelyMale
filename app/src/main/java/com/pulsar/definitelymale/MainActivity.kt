@@ -1,5 +1,6 @@
 package com.pulsar.definitelymale
 
+import com.pulsar.definitelymale.ui.IntroScreen
 import android.Manifest
 import android.content.ComponentName
 import android.content.Context
