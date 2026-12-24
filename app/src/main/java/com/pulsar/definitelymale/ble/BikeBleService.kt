@@ -38,11 +38,15 @@ class BikeBleService : Service() {
     private var telemetryChar: BluetoothGattCharacteristic? = null
     private var alertsChar: BluetoothGattCharacteristic? = null
     private var missedCallChar: BluetoothGattCharacteristic? = null
+    private var buttonChar: BluetoothGattCharacteristic? = null
+
     private var activeScanner: BluetoothLeScanner? = null
     private var activeCallback: ScanCallback? = null
     private var scanJob: Job? = null
     private var heartbeatJob: Job? = null
+    private var buttonPollJob: Job? = null
     private var isScanning = false
+    private var lastPolledHex = ""
 
     // Live telephony
     private var telephonyManager: TelephonyManager? = null
@@ -55,6 +59,7 @@ class BikeBleService : Service() {
     private var callMode = 0 // 0 = IDLE, 1 = RINGING, 2 = ACTIVE
     private var activeCallerName = ""
     private var lastIncomingNumber = ""
+    private var missedCallCount = 0
 
     // Exposed UI State
     private val _status = MutableStateFlow("DISCONNECTED")
@@ -87,7 +92,7 @@ class BikeBleService : Service() {
     private val _navStatus = MutableStateFlow("Google Maps idle")
     val navStatus = _navStatus.asStateFlow()
 
-    private val _lastButtonHex = MutableStateFlow("Connect bike to scan notify channels...")
+    private val _lastButtonHex = MutableStateFlow("Connect bike & press Mode...")
     val lastButtonHex = _lastButtonHex.asStateFlow()
 
     inner class LocalBinder : Binder() {
@@ -229,14 +234,24 @@ class BikeBleService : Service() {
                 sendTelemetryNow()
             }
             TelephonyManager.CALL_STATE_IDLE -> {
-                if (callMode == 1 && lastIncomingNumber.isNotBlank()) {
-                    sendMissedCall(activeCallerName.ifBlank { lastIncomingNumber }, lastIncomingNumber)
-                }
+                val wasRinging = (callMode == 1)
+                val missedName = activeCallerName.ifBlank { lastIncomingNumber.ifBlank { "Missed Call" } }
+                val missedNum = lastIncomingNumber
+
                 callMode = 0
                 activeCallerName = ""
                 lastIncomingNumber = ""
                 _callStateText.value = "Idle"
+                // First clear the ringing/green-LED state on 0210
                 sendTelemetryNow()
+
+                if (wasRinging) {
+                    missedCallCount = (missedCallCount + 1).coerceAtMost(99)
+                    scope.launch {
+                        delay(300L)
+                        sendMissedCall(missedName, missedNum)
+                    }
+                }
             }
         }
     }
@@ -390,6 +405,35 @@ class BikeBleService : Service() {
         heartbeatJob = null
     }
 
+    private fun startButtonPolling() {
+        buttonPollJob?.cancel()
+        val ch = buttonChar ?: run {
+            _lastButtonHex.value = "0a10 characteristic not found"
+            return
+        }
+        val canRead = (ch.properties and BluetoothGattCharacteristic.PROPERTY_READ) != 0
+        if (!canRead) {
+            _lastButtonHex.value = "0a10 listening (notify only)"
+            return
+        }
+        _lastButtonHex.value = "Polling 0a10 every 700ms..."
+        buttonPollJob = scope.launch {
+            while (isActive && _isLinked.value) {
+                val g = gatt ?: break
+                try {
+                    g.readCharacteristic(ch)
+                } catch (_: Exception) {
+                }
+                delay(700L)
+            }
+        }
+    }
+
+    private fun stopButtonPolling() {
+        buttonPollJob?.cancel()
+        buttonPollJob = null
+    }
+
     private fun sendTelemetryNow() {
         val g = gatt ?: return
         val ch = telemetryChar ?: return
@@ -411,8 +455,10 @@ class BikeBleService : Service() {
         } else {
             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         }
+        @Suppress("DEPRECATION")
         ch.value = data
         return try {
+            @Suppress("DEPRECATION")
             g.writeCharacteristic(ch)
         } catch (_: Exception) {
             false
@@ -424,14 +470,6 @@ class BikeBleService : Service() {
             (it.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ||
                 (it.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
         }
-
-        if (notifyChars.isEmpty()) {
-            _lastButtonHex.value = "No NOTIFY channels found in OTC service"
-            return
-        }
-
-        val shortIds = notifyChars.joinToString(", ") { shortUuid(it.uuid) }
-        _lastButtonHex.value = "Listening on: $shortIds"
 
         scope.launch {
             for (ch in notifyChars) {
@@ -452,7 +490,7 @@ class BikeBleService : Service() {
                         @Suppress("DEPRECATION")
                         g.writeDescriptor(cccd)
                     }
-                    delay(250L)
+                    delay(200L)
                 } catch (_: Exception) {
                 }
             }
@@ -464,10 +502,12 @@ class BikeBleService : Service() {
         return if (s.length >= 8) s.substring(4, 8) else s
     }
 
-    private fun handleNotifyPacket(uuid: UUID, data: ByteArray) {
+    private fun handleButtonBytes(uuid: UUID, data: ByteArray, source: String) {
         if (data.isEmpty()) return
         val hex = data.joinToString(" ") { "%02X".format(it) }
-        _lastButtonHex.value = "${shortUuid(uuid)} RX: $hex"
+        if (source == "POLL" && hex == lastPolledHex) return
+        lastPolledHex = hex
+        _lastButtonHex.value = "${shortUuid(uuid)} $source: $hex"
     }
 
     fun stopScan() {
@@ -498,6 +538,7 @@ class BikeBleService : Service() {
         }
 
         stopHeartbeat()
+        stopButtonPolling()
         gatt?.close()
         gatt = null
         _isLinked.value = false
@@ -512,115 +553,7 @@ class BikeBleService : Service() {
                     it.uuid == OtcBleProtocol.SERVICE_UUID
                 } == true
 
-                if (matchesActiveBike(result.device) || (activeBike?.bleAddress.isNullOrBlank() && hasOtcUuid)) {
-                    stopScan()
-                    val label = name.ifBlank { result.device.address }
-                    _connectedDeviceName.value = label
-                    _status.value = "CONNECTING TO $label..."
-                    gatt = result.device.connectGatt(
-                        this@BikeBleService,
-                        false,
-                        gattCallback,
-                        BluetoothDevice.TRANSPORT_LE
-                    )
-                }
-            }
-
-            override fun onScanFailed(errorCode: Int) {
-                stopScan()
-                _status.value = "SCAN ERROR ($errorCode)"
-            }
-        }
-
-        activeCallback = callback
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
-        scanner.startScan(null, settings, callback)
-
-        scanJob = scope.launch {
-            delay(15000)
-            if (isScanning) {
-                stopScan()
-                _status.value = "NOT FOUND — TAP CONNECT"
-            }
-        }
-    }
-
-    fun disconnect() {
-        stopHeartbeat()
-        stopScan()
-        gatt?.disconnect()
-        gatt?.close()
-        gatt = null
-        _isLinked.value = false
-     _status.value = "DISCONNECTED"
-        updateNotification("Disconnected")
-    }
-
-    private val gattCallback = object : BluetoothGattCallback() {
-        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                val label = g.device?.name.orEmpty().ifBlank { _connectedDeviceName.value.ifBlank { "PULSAR" } }
-                _connectedDeviceName.value = label
-                _status.value = "DISCOVERING $label..."
-                g.discoverServices()
-            } else {
-                stopHeartbeat()
-                g.close()
-                if (gatt == g) gatt = null
-                _isLinked.value = false
-                _status.value = "DISCONNECTED"
-                updateNotification("Disconnected")
-            }
-        }
-
-        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                _status.value = "SERVICE ERROR ($status)"
-                return
-            }
-            val svc = g.getService(OtcBleProtocol.SERVICE_UUID)
-            if (svc == null) {
-                _status.value = "CONNECTED (NO OTC SERVICE)"
-                return
-            }
-            tbtChar = svc.getCharacteristic(OtcBleProtocol.TBT_NAV_UUID)
-            telemetryChar = svc.getCharacteristic(OtcBleProtocol.TELEMETRY_UUID)
-            missedCallChar = svc.getCharacteristic(OtcBleProtocol.MISSED_CALL_UUID)
-            alertsChar = svc.getCharacteristic(OtcBleProtocol.ALERTS_UUID)
-
-            subscribeAllNotifyChars(g, svc)
-
-            g.device?.let { rememberConnectedDeviceOnActiveBike(it) }
-
-            val label = g.device?.name.orEmpty().ifBlank { _connectedDeviceName.value.ifBlank { "PULSAR" } }
-            _connectedDeviceName.value = label
-            _isLinked.value = true
-            _status.value = "CONNECTED TO $label"
-            updateNotification("Connected to $label")
-            startHeartbeat()
-        }
-
-        @Deprecated("Deprecated in API 33")
-        override fun onCharacteristicChanged(
-            g: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic
-        ) {
-            @Suppress("DEPRECATION")
-            handleNotifyPacket(characteristic.uuid, characteristic.value ?: return)
-        }
-
-        override fun onCharacteristicChanged(
-            g: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-            value: ByteArray
-        ) {
-            handleNotifyPacket(characteristic.uuid, value)
-        }
-    }
-
-    fun sendMissedCall(callerName: String, callerNumber: String) {
+             fun sendMissedCall(callerName: String, callerNumber: String) {
         val g = gatt ?: return
         val ch = missedCallChar ?: return
         val frame = OtcBleProtocol.buildMissedCallPacket(callerName, callerNumber)
@@ -689,6 +622,7 @@ class BikeBleService : Service() {
     override fun onDestroy() {
         unregisterTelephonyListeners()
         stopHeartbeat()
+        stopButtonPolling()
         stopScan()
         scope.cancel()
         gatt?.close()
@@ -698,8 +632,9 @@ class BikeBleService : Service() {
 
     companion object {
         private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+        private val BUTTON_EVENT_UUID: UUID = UUID.fromString("0a10676e-6972-6565-6e69-676e4543544f")
 
         @Volatile
         var instance: BikeBleService? = null
     }
-}
+            }
