@@ -57,6 +57,9 @@ class MainActivity : ComponentActivity() {
     private val bleStatus = MutableStateFlow("DISCONNECTED")
     private val bleLinked = MutableStateFlow(false)
     private val lastAlert = MutableStateFlow("No alerts sent yet")
+    private val probeIndex = MutableStateFlow(0)
+    private val probeValue = MutableStateFlow(3)
+    private val probeStatus = MutableStateFlow("Ready to test byte 0 = 3")
     private val speedKmh = MutableStateFlow(0)
     private val peakSpeedKmh = MutableStateFlow(0)
 
@@ -95,19 +98,17 @@ class MainActivity : ComponentActivity() {
         startForegroundService(intent)
         bindService(intent, connection, Context.BIND_AUTO_CREATE)
 
-        // Wire live Calls, SMS & WhatsApp notifications
         BikeNotificationListener.onAlertReceived = { type, title, text ->
             bleService?.sendAlert(type, title, text)
         }
 
-        // Wire Google Maps / Waze Turn-by-Turn updates (0110)
         BikeNotificationListener.onNavUpdate = { title, text ->
             val cal = Calendar.getInstance()
             val hour = cal.get(Calendar.HOUR).let { if (it == 0) 12 else it }
             val min = cal.get(Calendar.MINUTE)
             val isPm = cal.get(Calendar.AM_PM) == Calendar.PM
             val frame = OtcBleProtocol.buildTbtFrame(
-                maneuverOpcode = 0x42, // Default straight/forward opcode
+                maneuverOpcode = 0x42,
                 nextTurnMeters = 200,
                 totalMeters = 1000,
                 etaHour = hour,
@@ -130,10 +131,22 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(bleService) {
                 bleService?.let { svc -> svc.lastAlert.collect { lastAlert.value = it } }
             }
+            LaunchedEffect(bleService) {
+                bleService?.let { svc -> svc.probeIndex.collect { probeIndex.value = it } }
+            }
+            LaunchedEffect(bleService) {
+                bleService?.let { svc -> svc.probeValue.collect { probeValue.value = it } }
+            }
+            LaunchedEffect(bleService) {
+                bleService?.let { svc -> svc.probeStatus.collect { probeStatus.value = it } }
+            }
 
             val status by bleStatus.collectAsState()
             val linked by bleLinked.collectAsState()
             val alertText by lastAlert.collectAsState()
+            val pIdx by probeIndex.collectAsState()
+            val pVal by probeValue.collectAsState()
+            val pStat by probeStatus.collectAsState()
             val speed by speedKmh.collectAsState()
             val peak by peakSpeedKmh.collectAsState()
 
@@ -143,10 +156,16 @@ class MainActivity : ComponentActivity() {
                 speed = speed,
                 peakSpeed = peak,
                 lastAlert = alertText,
+                probeIndex = pIdx,
+                probeValue = pVal,
+                probeStatus = pStat,
                 onResetPeak = { peakSpeedKmh.value = 0 },
                 onScanClick = { bleService?.startScanAndConnect() },
                 onTestAlert = { bleService?.sendAlert("CALL", "Test Rider", "Incoming call") },
-                onClearCall = { bleService?.clearCallState() }
+                onClearCall = { bleService?.clearCallState() },
+                onStepIndex = { d -> bleService?.stepProbeIndex(d) },
+                onStepValue = { d -> bleService?.stepProbeValue(d) },
+                onSendProbe = { bleService?.fireProbePacket() }
             )
         }
     }
@@ -201,10 +220,16 @@ private fun PulsarCockpitApp(
     speed: Int,
     peakSpeed: Int,
     lastAlert: String,
+    probeIndex: Int,
+    probeValue: Int,
+    probeStatus: String,
     onResetPeak: () -> Unit,
     onScanClick: () -> Unit,
     onTestAlert: () -> Unit,
-    onClearCall: () -> Unit
+    onClearCall: () -> Unit,
+    onStepIndex: (Int) -> Unit,
+    onStepValue: (Int) -> Unit,
+    onSendProbe: () -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     val context = LocalContext.current
@@ -276,7 +301,18 @@ private fun PulsarCockpitApp(
         ) {
             when (selectedTab) {
                 0 -> CockpitTab(speed, peakSpeed, status, lastAlert, onResetPeak)
-                1 -> AlertsTab(notifEnabled, lastAlert, onTestAlert, onClearCall) {
+                1 -> AlertsTab(
+                    notifEnabled = notifEnabled,
+                    lastAlert = lastAlert,
+                    probeIndex = probeIndex,
+                    probeValue = probeValue,
+                    probeStatus = probeStatus,
+                    onTestAlert = onTestAlert,
+                    onClearCall = onClearCall,
+                    onStepIndex = onStepIndex,
+                    onStepValue = onStepValue,
+                    onSendProbe = onSendProbe
+                ) {
                     context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 }
                 2 -> BleTab(status, isLinked, onScanClick)
@@ -415,8 +451,14 @@ private fun CockpitTab(
 private fun AlertsTab(
     notifEnabled: Boolean,
     lastAlert: String,
+    probeIndex: Int,
+    probeValue: Int,
+    probeStatus: String,
     onTestAlert: () -> Unit,
     onClearCall: () -> Unit,
+    onStepIndex: (Int) -> Unit,
+    onStepValue: (Int) -> Unit,
+    onSendProbe: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     Column(
@@ -465,7 +507,6 @@ private fun AlertsTab(
                 }
             }
         }
-
         Card(
             colors = CardDefaults.cardColors(containerColor = CardDark),
             shape = RoundedCornerShape(22.dp),
@@ -505,6 +546,71 @@ private fun AlertsTab(
                 }
             }
         }
+
+        // Byte Calibrator Card to find exact Battery / Signal / Call byte offsets
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardDark),
+            shape = RoundedCornerShape(22.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(20.dp)) {
+                Text(
+                    text = "CLUSTER BYTE CALIBRATOR (0210)",
+                    color = AccentRed,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.4.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(text = probeStatus, color = TextPrimary, fontSize = 13.sp)
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Byte Index: $probeIndex", color = TextMuted, fontSize = 13.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { onStepIndex(-1) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))
+                        ) { Text("-") }
+                        Button(
+                            onClick = { onStepIndex(1) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))
+                        ) { Text("+") }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Value (0–4): $probeValue", color = TextMuted, fontSize = 13.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { onStepValue(-1) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))
+                        ) { Text("-") }
+                        Button(
+                            onClick = { onStepValue(1) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232B3A))
+                        ) { Text("+") }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                Button(
+                    onClick = onSendProbe,
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentRed),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("SEND TEST BYTE", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
     }
 }
 
